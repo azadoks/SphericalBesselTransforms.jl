@@ -11,45 +11,46 @@ export sbt!
 export sbt
 export sbtfreq
 
+# Equation numbers refer to J. D. Talman, "NumSBT: A subroutine for calculating
+# spherical Bessel transforms numerically", Comput. Phys. Commun. 180, 332 (2009).
+
 """
-Precompute the FFT convolution kernels `Mℓ_t` (large-`k` branch) and `M̄ℓ_t`
-(small-`k` branch) for angular momenta `0:ℓmax`.
+Precompute the convolution kernels for angular momenta `0:ℓmax`: `Mℓ_t` for
+the large-`k` branch (Eqs. (12)–(24) and (32)) and `Âℓ` for the small-`k`
+branch (Eq. (37)).
 """
 function construct_Mℓ_t(ℓmax, nr, Δt, κmin, ρmin, Δρ)
-    t = collect(0:(nr - 1)) * Δt
-    Mℓ_t = zeros(Complex{Float64}, nr, ℓmax + 1)
+    t = (0:(nr - 1)) .* Δt  # t_n of Eq. (31)
+    Mℓ_t = zeros(Complex{eltype(t)}, nr, ℓmax + 1)
 
-    # ℓ=0
-    # Eq.(19)
-    Φ₁ = imag.(loggamma.(1 / 2 .- im * t))
-    Φ₂ = -atan.(tanh.(π * t / 2))
-    # Talman halves the t = 0 term here.
-    # The large-k branch's irfft does that implicitly,
-    # so we do not halve it.
-    Mℓ_t[:, 1] .= sqrt(π / 2) * exp.(im * (Φ₁ + Φ₂)) / nr
-    Mℓ_t[:, 1] .*= exp.(im * t * (κmin + ρmin))
+    # ℓ = 0, Eqs. (19)–(21)
+    Φ₁ = imag.(loggamma.(1 / 2 .- im .* t))
+    Φ₂ = -atan.(tanh.(π .* t ./ 2))
+    # The factor 2/N of Eq. (32) with N = 2nr, and the phase exp(i(κmin + ρmin)t),
+    # are folded into the kernel, as in Talman's code. The kernel depends on the
+    # grids only through κmin + ρmin, so it serves both directions (end of Sec. 3).
+    # Talman also halves the t = 0 term (trapezoidal end weight, Eq. (31)); the
+    # large-k branch's irfft does that implicitly, so it is not halved here.
+    Mℓ_t[:, 1] .= sqrt(π / 2) .* exp.(im .* (Φ₁ .+ Φ₂ .+ (κmin + ρmin) .* t)) ./ nr
 
-    # ℓ=1
-    # Eq.(16)
+    # ℓ = 1, Eq. (16)
     if ℓmax >= 1
-        ϕ = atan.(tanh.(π * t / 2)) - atan.(2t)
-        Mℓ_t[:, 2] .= exp.(2im * ϕ) .* Mℓ_t[:, 1]
+        φ = -Φ₂ .- atan.(2 .* t)
+        Mℓ_t[:, 2] .= exp.(2im .* φ) .* Mℓ_t[:, 1]
     end
 
-    # ℓ=2...ℓmax
-    # Eq.(24)
+    # ℓ ≥ 2, Eq. (24): M_ℓ = exp(-2iφ_{ℓ-1}) M_{ℓ-2}
     for ℓ in 2:ℓmax
-        iℓ = ℓ + 1
-        ϕ = atan.(2t / (2 * (ℓ - 1) + 1))
-        Mℓ_t[:, iℓ] .= exp.(-2im * ϕ) .* Mℓ_t[:, iℓ - 2]
+        φ = atan.(2 .* t ./ (2ℓ - 1))
+        Mℓ_t[:, ℓ + 1] .= exp.(-2im .* φ) .* Mℓ_t[:, ℓ - 1]
     end
 
-    # Eq.(35)
-    ℓs = 0:ℓmax
-    xs = exp.(ρmin .+ κmin .+ collect(0:(2nr - 1)) .* Δρ)
-    jℓ_x = [sphericalbesselj(ℓ, x) for x in xs, ℓ in ℓs]
-    M̄ℓ_t = rfft(jℓ_x, 1)
-    return (; Mℓ_t, M̄ℓ_t)
+    # a_n of Eq. (35) and its transform â_k of Eq. (37). With Julia's sign
+    # convention (opposite to Eq. (30)), â*_k is rfft(a)_k.
+    xs = exp.(ρmin + κmin .+ (0:(2nr - 1)) .* Δρ)
+    jℓ_x = [sphericalbesselj(ℓ, x) for x in xs, ℓ in 0:ℓmax]
+    Âℓ = rfft(jℓ_x, 1)
+    return (; Mℓ_t, Âℓ)
 end
 
 """
@@ -67,18 +68,24 @@ function check_log_grid(r)
     return nothing
 end
 
+# ρmin, Δρ and κmin for the logarithmic grid r and the k grid ending at kmax.
+# The k grid has the same spacing as r (Δκ = Δρ, Sec. 3).
+function log_grids(r, kmax)
+    check_log_grid(r)
+    ρmin = log(minimum(r))
+    ρmax = log(maximum(r))
+    Δρ = (ρmax - ρmin) / (length(r) - 1)
+    κmin = log(kmax) - (ρmax - ρmin)
+    return ρmin, Δρ, κmin
+end
+
 """
 Return the logarithmic `k` grid conjugate to a logarithmic radial grid `r`,
 with maximum value `kmax`.
 """
 function sbtfreq(r, kmax = 500)
-    check_log_grid(r)
-    ρmin = log(minimum(r))
-    ρmax = log(maximum(r))
-    Δρ = (ρmax - ρmin) / (length(r) - 1)
-    κmax = log(kmax)
-    κmin = κmax - (ρmax - ρmin)
-    return exp(κmin) * exp.(collect(0:(length(r) - 1)) .* Δρ)
+    _, Δρ, κmin = log_grids(r, kmax)
+    return exp.(κmin .+ (0:(length(r) - 1)) .* Δρ)
 end
 
 """
@@ -96,11 +103,12 @@ struct SBTPlan{T}
     k::Vector{T}
     kmin::T
     # Ratios to the first grid point; the same on the r and k grids.
-    extrap::Vector{T}  # nr: (x/xmin) on the extension below xmin
+    # The powers 3/2 come from α = 3/2 in Eqs. (10)–(14).
+    extrap::Vector{T}  # nr: x/xmin on the extension below xmin (Sec. 4)
     premult::Vector{T}  # 2nr: (x/xmin)^(3/2) on the extended grid
-    post_div_fac::Vector{T}
-    Mℓ_t::Matrix{Complex{T}}
-    M̄ℓ_t::Matrix{Complex{T}}
+    postdiv::Vector{T}  # nr: (y/ymin)^(-3/2) on the output grid
+    Mℓ_t::Matrix{Complex{T}}  # nr × (ℓmax + 1), large-k kernel
+    Âℓ::Matrix{Complex{T}}  # (nr + 1) × (ℓmax + 1), small-k kernel
     rfft_plan  # length 2nr → nr + 1
     irfft_plan  # length nr + 1 → 2nr
 end
@@ -110,7 +118,7 @@ Scratch buffers for transforms with an [`SBTPlan`](@ref). Each task that
 transforms concurrently needs its own workspace.
 """
 struct SBTWorkspace{T}
-    frα::Vector{T}  # 2nr: FFT input, then output
+    frα::Vector{T}  # 2nr: f·r^α with α = 3/2 (FFT input), then FFT output
     spec::Vector{Complex{T}}  # nr + 1: spectrum
 end
 
@@ -135,35 +143,26 @@ function check_args(g, ℓ, f, plan::SBTPlan, ws::SBTWorkspace)
 end
 
 function SBTPlan{T}(r::AbstractVector{T}, ℓmax::Int = 10, kmax::T = T(500)) where {T}
-    check_log_grid(r)
+    ρmin, Δρ, κmin = log_grids(r, kmax)
     nr = length(r)
-    rmin = minimum(r)
-
-    ρmin = log(minimum(r))
-    ρmax = log(maximum(r))
-    Δρ = (ρmax - ρmin) / (nr - 1)
-
-    κmax = log(kmax)
-    κmin = κmax - (ρmax - ρmin)
-    k = exp(κmin) * exp.(collect(0:(nr - 1)) .* Δρ)
-    kmin = minimum(k)
+    k = sbtfreq(r, kmax)
 
     extrap = exp.(Δρ .* (-nr:-1))
     premult = exp.(3 / 2 * Δρ .* (-nr:(nr - 1)))
-    post_div_fac = exp.(-collect(0:(nr - 1)) * 3 / 2 * Δρ)
+    postdiv = exp.(-3 / 2 * Δρ .* (0:(nr - 1)))
 
-    Δt = 2π / (2nr * Δρ)
-    Mℓ_t, M̄ℓ_t = construct_Mℓ_t(ℓmax, nr, Δt, κmin, ρmin, Δρ)
+    Δt = 2π / (2nr * Δρ)  # Δρ Δt = 2π/N with N = 2nr, after Eq. (30)
+    Mℓ_t, Âℓ = construct_Mℓ_t(ℓmax, nr, Δt, κmin, ρmin, Δρ)
 
     rfft_plan = plan_rfft(zeros(T, 2nr))
     irfft_plan = plan_irfft(zeros(Complex{T}, nr + 1), 2nr)
 
     return SBTPlan{T}(
         ℓmax,
-        r, rmin, nr, Δρ,
-        k, kmin,
-        extrap, premult, post_div_fac,
-        Mℓ_t, M̄ℓ_t,
+        r, minimum(r), nr, Δρ,
+        k, minimum(k),
+        extrap, premult, postdiv,
+        Mℓ_t, Âℓ,
         rfft_plan, irfft_plan
     )
 end
@@ -200,9 +199,10 @@ function sbt_large_k!(
         ymin::T
     ) where {T}
     check_args(g, ℓ, f, plan, ws)
-    # Follows the procedure outlined in Sec.(3) of the paper following Eq.(32)
+    # The steps listed after Eq. (32), on the input grid extended below xmin.
 
-    # Step 1
+    # Step 1: multiply f by (x/xmin)^(3/2). Below xmin, f is extrapolated as
+    # C x^(np_in + ℓ) (Sec. 4).
     @inbounds for i in 1:plan.nr
         ws.frα[i] = f[1] * plan.extrap[i]^(np_in + ℓ) * plan.premult[i]
     end
@@ -210,22 +210,23 @@ function sbt_large_k!(
         ws.frα[plan.nr + i] = f[i] * plan.premult[plan.nr + i]
     end
 
-    # Step 2
+    # Step 2: FFT to obtain ζ_n of Eq. (29) (conjugated: Julia's sign
+    # convention is opposite to Eq. (30)).
     mul!(ws.spec, plan.rfft_plan, ws.frα)
 
-    # Step 3
+    # Step 3: multiply by the kernel and keep n < N/2 (Eq. (31)).
     @inbounds for i in 1:plan.nr
         ws.spec[i] = conj(ws.spec[i]) * plan.Mℓ_t[i, ℓ + 1]
     end
     ws.spec[plan.nr + 1] = zero(Complex{T})
 
-    # Steps 4 and 5
+    # Steps 4 and 5: inverse FFT and divide by (y/ymin)^(3/2).
     # The real part of the inverse FFT of the zero-padded length-2nr spectrum
     # is half the irfft of its first nr + 1 entries (t = 0 term not halved).
     mul!(ws.frα, plan.irfft_plan, ws.spec)
     c = (xmin / ymin)^(3 / 2) * plan.nr
     @inbounds for i in 1:plan.nr
-        g[i] = c * ws.frα[plan.nr + i] * plan.post_div_fac[i]
+        g[i] = c * ws.frα[plan.nr + i] * plan.postdiv[i]
     end
     return g
 end
@@ -258,11 +259,13 @@ function sbt_small_k!(
         x::AbstractVector{T}
     ) where {T}
     check_args(g, ℓ, f, plan, ws)
+    # Eq. (34) with α = 0: the convolution s_m = Σ_n a_{m+n} b_n of Eq. (35),
+    # with b_n = x_n³ f_n zero-padded to 2nr, evaluated with FFTs (Eqs. (36)–(38)).
     ws.frα[1:plan.nr] .= x .^ 3 .* f
     ws.frα[(plan.nr + 1):end] .= T(0)
     mul!(ws.spec, plan.rfft_plan, ws.frα)
     @inbounds for i in 1:plan.nr + 1
-        ws.spec[i] = conj(ws.spec[i]) * plan.M̄ℓ_t[i, ℓ + 1]
+        ws.spec[i] = conj(ws.spec[i]) * plan.Âℓ[i, ℓ + 1]
     end
     mul!(ws.frα, plan.irfft_plan, ws.spec)
     # g may be view(ws.frα, 1:plan.nr),
@@ -316,6 +319,7 @@ function sbt!(
     # The small-k result is left in the first half of the FFT buffer.
     g_small = view(workspace.frα, 1:plan.nr)
     sbt_small_k!(g_small, ℓ, f, plan, workspace, x)
+    # Switch where the branches' absolute difference is smallest (end of Sec. 4).
     minloc = argmin(i -> abs(g[i] - g_small[i]), 1:plan.nr)
     copy!(view(g, 1:minloc), view(g_small, 1:minloc))
     normalize && (g .*= sqrt(2 / T(π)))
