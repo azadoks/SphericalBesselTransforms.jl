@@ -309,7 +309,7 @@ function sbt!(
         ℓ::Integer,
         f::AbstractVector{T},
         plan::SBTPlan{T},
-        np::Integer = 1; normalize = false,
+        np::Integer = 0; normalize = false,
         direction = :forward,
         workspace::SBTWorkspace{T} = SBTWorkspace(plan)
     ) where {T}
@@ -333,7 +333,8 @@ function sbt(
         ℓ::Integer,
         f::AbstractVector{T},
         plan::SBTPlan{T},
-        np::Integer = 1; kwargs...
+        np::Integer = 0;
+        kwargs...
     ) where {T}
     g = zeros(T, plan.nr)
     return sbt!(g, ℓ, f, plan, np; kwargs...)
@@ -349,7 +350,7 @@ function sbt(
         ℓ::Integer,
         f::AbstractVector{T},
         r::AbstractVector{T};
-        kmax = 500, np = 1,
+        kmax = 500, np = 0,
         kwargs...
     ) where {T}
     plan = SBTPlan{T}(r, ℓ, convert(T, kmax))
