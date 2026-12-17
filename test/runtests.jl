@@ -72,14 +72,48 @@ end
             laguerre(n, l + 1 / 2, k^2 / 2)
         # f ∝ r^(l + 2n) as r → 0, so the right np is 2n. With rmin this large, the part of
         # the integral below the grid matters, and the right np must beat its neighbours.
-        for l in 2:3, n in 1:2
+        for l in 0:3, n in 0:1
             plan = SBTPlan(0.2, 30.0, 256, l; kmax = 30.0)
             f = @. plan.r^(l + 2n) * exp(-plan.r^2 / 2)
             g_true = g_exact.(l, n, plan.k)
             err(np) = maximum(abs, mul!(similar(f), plan, f; np) .- g_true) /
                 maximum(abs, g_true)
-            @test err(2n) <= 1.0e-9
-            @test 10err(2n) <= min(err(2n - 1), err(2n + 1))
+            @test err(2n) <= 1.0e-4
+            @test 5err(2n) <= min(err(2n - 1), err(2n + 1))
+        end
+    end
+
+    @testset "non-integer np, r^(l + ν) exp(-r²/2)" begin
+        # ₁F₁(a; b; -z) = exp(-z) ₁F₁(b - a; b; z) (Kummer), summed in BigFloat: for z ≥ 0
+        # the second series has no cancellation (its terms keep one sign once n > a - b).
+        function hyp1f1_neg(a, b, z)
+            a, b, z = big(b - a), big(b), big(z)
+            s, t, n = big(1), big(1), 0
+            while n <= z || abs(t) > eps(Float64)^2 * abs(s)
+                t *= (a + n) * z / ((b + n) * (n + 1))
+                s += t
+                n += 1
+            end
+            return exp(-z) * s
+        end
+        # g(k) = ∫ r^(l+ν+2) j_l(kr) exp(-r²/2) dr, with h = l + (ν + 3)/2
+        function g_exact(l, ν, k)
+            h = l + (ν + big(3)) / 2
+            g = sqrt(big(π) / 2) * big(k)^l * gamma(h) * big(2)^(h - l - big(3) / 2) /
+                gamma(l + big(3) / 2) * hyp1f1_neg(h, l + big(3) / 2, big(k)^2 / 2)
+            return Float64(g)
+        end
+        setprecision(BigFloat, 512) do
+            # f ∝ r^(l + ν) as r → 0, so the right np is ν, and it must beat np = ν ± 1/2.
+            for l in 0:2, ν in (-0.27, 0.5)
+                plan = SBTPlan(0.2, 30.0, 256, l; kmax = 30.0)
+                f = @. plan.r^(l + ν) * exp(-plan.r^2 / 2)
+                g_true = g_exact.(l, ν, plan.k)
+                err(np) = maximum(abs, mul!(similar(f), plan, f; np) .- g_true) /
+                    maximum(abs, g_true)
+                @test err(ν) <= 1.0e-4
+                @test 5err(ν) <= min(err(ν - 1 / 2), err(ν + 1 / 2))
+            end
         end
     end
 

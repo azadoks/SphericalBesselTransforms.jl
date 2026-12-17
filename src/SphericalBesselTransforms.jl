@@ -82,8 +82,8 @@ of `p`. The public fields are
 The input should be smooth and decay at large argument, and must have length
 `nr`. The keywords of `mul!` and `ldiv!` are
  - `np`: the input behaves as ``x^{l + np}`` as ``x → 0``, which is used to
-   extrapolate it below the first grid point; `l + np ≥ -1`, and `*` and `\\`
-   use `np = 0`.
+   extrapolate it below the first grid point; `np` need not be an integer,
+   `l + np ≥ -1`, and `*` and `\\` use `np = 0`.
  - `workspace`: an [`SBTWorkspace`](@ref), allocated if not given. Concurrent
    tasks may share a plan, but each needs its own workspace. The input, output
    and workspace must not alias each other.
@@ -98,6 +98,7 @@ struct SBTPlan{T <: FFTWFloat, D, P, IP}
     premult::Vector{T}  # (x/xmin)^(3/2) on either grid; α = 3/2 of Eqs. (10)–(14)
     M_t::Vector{Complex{T}}  # nr
     Â::Vector{Complex{T}}  # nr + 1
+    a::Vector{T}  # nr; a_n of Eq. (35) for n < nr
     rfft_plan::P  # 2nr → nr + 1
     irfft_plan::IP  # nr + 1 → 2nr
 end
@@ -157,7 +158,7 @@ function _sbtplan(::Type{T}, r, l, kmax, normalize) where {T}
     rmin, rmax = Float64(first(r)), Float64(last(r))
     Δρ = log(rmax / rmin) / (nr - 1)
     κρmin = log(Float64(kmax) * rmin^2 / rmax)
-    M_t, Â = _construct_kernels(l, nr, Δρ, κρmin)
+    M_t, Â, a = _construct_kernels(l, nr, Δρ, κρmin)
 
     r = Vector{T}(r)
     k = _kgrid(r, T(kmax))
@@ -168,14 +169,14 @@ function _sbtplan(::Type{T}, r, l, kmax, normalize) where {T}
 
     return SBTPlan{T, :forward, typeof(rfft_plan), typeof(irfft_plan)}(
         Int(l), nr, r, k, normalize, T(Δρ), T.(premult),
-        Complex{T}.(M_t), Complex{T}.(Â),
+        Complex{T}.(M_t), Complex{T}.(Â), T.(a),
         rfft_plan, irfft_plan
     )
 end
 
 function Base.inv(p::SBTPlan{T, D, P, IP}) where {T, D, P, IP}
     return SBTPlan{T, _flip(D), P, IP}(
-        p.l, p.nr, p.r, p.k, p.normalize, p.Δρ, p.premult, p.M_t, p.Â,
+        p.l, p.nr, p.r, p.k, p.normalize, p.Δρ, p.premult, p.M_t, p.Â, p.a,
         p.rfft_plan, p.irfft_plan
     )
 end
@@ -235,10 +236,11 @@ function _construct_kernels(l, nr, Δρ, κρmin)
     # a_n of Eq. (35) and its transform â_k of Eq. (37).
     # With Julia's sign convention (opposite to Eq. (30)), â*_k is rfft(a)_k.
     xs = exp.(κρmin .+ (0:(2nr - 1)) .* Δρ)
-    Â = rfft(_sphericalbesselj.(l, xs))
+    a = _sphericalbesselj.(l, xs)
+    Â = rfft(a)
     all(isfinite, M_t) && all(isfinite, Â) ||
         error("non-finite SBT kernels (l = $l, nr = $nr)")
-    return (; M_t, Â)
+    return (; M_t, Â, a = a[1:nr])
 end
 
 # === Workspaces ===
@@ -267,7 +269,7 @@ function LinearAlgebra.mul!(
         g::AbstractVector{<:Real},
         plan::SBTPlan{T},
         f::AbstractVector{<:Real};
-        np::Integer = 0,
+        np::Real = 0,
         workspace::SBTWorkspace{T} = SBTWorkspace(plan)
     ) where {T}
     x, y = _grids(plan)
@@ -288,9 +290,10 @@ Base.:\(plan::SBTPlan, g::AbstractVector{<:Real}) = inv(plan) * g
 
 function _sbt!(g, f, plan::SBTPlan{T}, ws::SBTWorkspace{T}, x, y, np, scale) where {T}
     _check_args(g, f, plan, ws, np)
+    np = T(np)
     c_large = (first(x) / first(y))^(T(3) / 2) * scale
     _sbt_large_k!(g, f, plan, ws, np, c_large)
-    _sbt_small_k!(ws.small_k, f, plan, ws, x, scale)
+    _sbt_small_k!(ws.small_k, f, plan, ws, x, np, scale)
     switch = _find_switch_index(g, ws.small_k, ws.signal)
     copyto!(g, 1, ws.small_k, 1, switch)
     return g
@@ -298,7 +301,7 @@ end
 
 function _check_args(g, f, plan::SBTPlan, ws::SBTWorkspace, np)
     # Below the first grid point f·(x/xmin)^(3/2) ∝ x^(l + np + 3/2) must decay.
-    if plan.l + np < -1
+    if !(plan.l + np >= -1)  # also rejects NaN
         throw(ArgumentError("need l + np ≥ -1, got l = $(plan.l) and np = $np"))
     end
     Base.require_one_based_indexing(f, g)
@@ -362,7 +365,7 @@ function _sbt_large_k!(g, f, plan::SBTPlan{T}, ws::SBTWorkspace{T}, np, c) where
     return g
 end
 
-function _sbt_small_k!(g, f, plan::SBTPlan{T}, ws::SBTWorkspace{T}, x, c) where {T}
+function _sbt_small_k!(g, f, plan::SBTPlan{T}, ws::SBTWorkspace{T}, x, np, c) where {T}
     nr = plan.nr
     # Eq. (34) with α = 0: the convolution s_m = Σ_n a_{m+n} b_n of Eq. (35),
     # with b_n = x_n³ f_n zero-padded to 2nr, evaluated with FFTs (Eqs. (36)–(38)).
@@ -375,11 +378,43 @@ function _sbt_small_k!(g, f, plan::SBTPlan{T}, ws::SBTWorkspace{T}, x, c) where 
         ws.spectrum[i] = conj(ws.spectrum[i]) * plan.Â[i]
     end
     mul!(ws.signal, plan.irfft_plan, ws.spectrum)
+
+    w = exp(-(plan.l + np + 3) * plan.Δρ)
+    b₀ = x[1]^3 * f[1]
+    t = _small_k_tail_start(plan, np)
     c *= plan.Δρ
+    cb₀ = c * b₀
     @inbounds for i in 1:nr
-        g[i] = c * ws.signal[i]
+        g[i] = muladd(cb₀, t, c * ws.signal[i])
+        t = muladd(w, t, w * plan.a[i])
     end
     return g
+end
+
+# Most power-series terms summed in _small_k_tail_start.
+const SMALL_K_TAIL_MAXTERMS = 100
+
+# t_0 = Σ_{j ≥ 1} w^j a_{-j}, with a_{-j} = j_l(x₀ exp(-jΔρ)) and x₀ = kmin rmin, summed
+# term by term over the power series j_l(x) = Σ_s c_s x^(l + 2s).
+# x₀ is tiny for any sensible grid, so the series converges in a few terms.
+function _small_k_tail_start(plan::SBTPlan{T}, np) where {T}
+    l, Δρ = plan.l, plan.Δρ
+    x₀ = first(plan.r) * first(plan.k)
+    term = one(T)  # c_s x₀^(l + 2s), starting from x₀^l / (2l + 1)!!
+    for j in 1:l
+        term *= x₀ / (2j + 1)
+    end
+    t = zero(T)
+    for s in 0:(SMALL_K_TAIL_MAXTERMS - 1)
+        if s > 0
+            term *= -x₀^2 / (2s * (2l + 2s + 1))
+        end
+        # Σ_{j ≥ 1} exp(-(2l + np + 3 + 2s) j Δρ)
+        δ = term / expm1((2l + np + 3 + 2s) * Δρ)
+        t += δ
+        abs(δ) <= eps(T) * abs(t) && break
+    end
+    return t
 end
 
 # Half-width of the window in _find_switch_index.
@@ -447,7 +482,7 @@ function sbt(
         f::AbstractVector{<:Real},
         r::AbstractVector{<:Real};
         kmax::Real,
-        np::Integer = 0,
+        np::Real = 0,
         normalize::Bool = false
     )
     plan = SBTPlan(r, l; kmax, normalize)
@@ -472,7 +507,7 @@ function isbt(
         g::AbstractVector{<:Real},
         k::AbstractVector{<:Real};
         rmax::Real,
-        np::Integer = 0,
+        np::Real = 0,
         normalize::Bool = false
     )
     plan = SBTPlan(k, l; kmax = rmax, normalize)
