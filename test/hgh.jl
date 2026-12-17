@@ -92,9 +92,9 @@ end
     rmin = 1.0 / 1024 / 32
     rmax = 20.0
     kmax = 500.0
-    ℓmax = 4
-    r = collect(logrange(rmin, rmax, N))
-    plan = SBTPlan{Float64}(r; ℓmax, kmax)
+    lmax = 4
+    r = collect(loggrid(rmin, rmax, N))
+    plan = SBTPlan{Float64}(r; lmax, kmax)
     for family_name in HGH_FAMILIES
         @testset "$(family_name)" begin
             family = PseudoFamily(family_name)

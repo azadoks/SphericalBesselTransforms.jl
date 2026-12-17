@@ -13,7 +13,7 @@ pkg> add https://github.com/azadoks/SphericalBesselTransforms.jl.git
 julia> using SphericalBesselTransforms
 
 # set up a _logarithmic_ grid
-julia> r = collect(logrange(1e-5, 20, 1000));
+julia> r = exp.(range(log(1e-5), log(20), 1000));
 
 # evaluate a function on the grid
 julia> f = 0.5 * 2.0^3 * exp.(-2.0 * r);
@@ -35,12 +35,12 @@ julia> f2 = isbt(l, g, k; rmax = 20);
 # set up
 julia> using SphericalBesselTransforms
 julia> lmax=5; kmax=500.0;
-julia> r = collect(logrange(1e-5, 20, 1000));
+julia> r = exp.(range(log(1e-5), log(20), 1000));
 julia> f = [0.5 * beta^3 * exp(-beta * ri) for ri in r, beta in (2, 3, 4)];
 
 # create the SBT plan, from the grid or from its parameters
-julia> plan = SBTPlan(r; ℓmax = lmax, kmax)
-julia> plan = SBTPlan(1e-5, 20, 1000; ℓmax = lmax, kmax)
+julia> plan = SBTPlan(r; kmax, lmax)
+julia> plan = SBTPlan(1e-5, 20, 1000; kmax, lmax)
 
 # perform many transforms
 julia> g = [sbt(0, f[:,i], plan) for i in axes(f, 2)]
