@@ -45,8 +45,8 @@ function construct_Mℓ_t(ℓmax, nr, Δt, κmin, ρmin, Δρ)
         Mℓ_t[:, ℓ + 1] .= exp.(-2im .* φ) .* Mℓ_t[:, ℓ - 1]
     end
 
-    # a_n of Eq. (35) and its transform â_k of Eq. (37). With Julia's sign
-    # convention (opposite to Eq. (30)), â*_k is rfft(a)_k.
+    # a_n of Eq. (35) and its transform â_k of Eq. (37).
+    # With Julia's sign convention (opposite to Eq. (30)), â*_k is rfft(a)_k.
     xs = exp.(ρmin + κmin .+ (0:(2nr - 1)) .* Δρ)
     jℓ_x = [sphericalbesselj(ℓ, x) for x in xs, ℓ in 0:ℓmax]
     Âℓ = rfft(jℓ_x, 1)
@@ -117,15 +117,17 @@ Scratch buffers for transforms with an [`SBTPlan`](@ref). Each task that
 transforms concurrently needs its own workspace.
 """
 struct SBTWorkspace{T}
-    frα::Vector{T}  # 2nr: f·r^α with α = 3/2 (FFT input), then FFT output
-    spec::Vector{Complex{T}}  # nr + 1: spectrum
+    # Real side of the rfft/irfft pair, length 2nr: the FFT input (f·(x/xmin)^(3/2)
+    # on the extended grid for large k; x³f zero-padded for small k), then the
+    # inverse FFT output.
+    signal::Vector{T}
+    spectrum::Vector{Complex{T}}  # complex side, length nr + 1
 end
 
 SBTWorkspace(plan::SBTPlan{T}) where {T} = SBTWorkspace{T}(
     zeros(T, 2plan.nr), zeros(Complex{T}, plan.nr + 1)
 )
 
-# The transform loops skip bounds checks, so every index they use is checked here.
 function check_args(g, ℓ, f, plan::SBTPlan, ws::SBTWorkspace)
     if !(0 <= ℓ <= plan.ℓmax)
         throw(ArgumentError("ℓ = $ℓ is outside 0:$(plan.ℓmax) supported by the plan"))
@@ -135,7 +137,7 @@ function check_args(g, ℓ, f, plan::SBTPlan, ws::SBTWorkspace)
             "f and g must have length nr = $(plan.nr), got $(length(f)) and $(length(g))"
         ))
     end
-    if length(ws.frα) != 2plan.nr || length(ws.spec) != plan.nr + 1
+    if length(ws.signal) != 2plan.nr || length(ws.spectrum) != plan.nr + 1
         throw(DimensionMismatch("workspace does not match plan (nr = $(plan.nr))"))
     end
     return nothing
@@ -201,36 +203,37 @@ function sbt_large_k!(
     # on the input grid extended below xmin.
 
     # Step 1: multiply f by (x/xmin)^(3/2).
-    # Below xmin, f is extrapolated as C x^(np + ℓ) (Sec. 4): at the extension
-    # points x_i = xmin exp(-(nr + 1 - i)Δρ), f·(x/xmin)^(3/2) is
-    # f[1] exp(-(np + ℓ + 3/2)(nr + 1 - i)Δρ), built here as a running product.
+    # Below xmin, f is extrapolated as C x^(np + ℓ) (Sec. 4):
+    # at the extension points x_i = xmin exp(-(nr + 1 - i)Δρ),
+    # f·(x/xmin)^(3/2) is f[1] exp(-(np + ℓ + 3/2)(nr + 1 - i)Δρ),
+    # built here as a running product.
     q = exp(-(np + ℓ + T(3) / 2) * plan.Δρ)
     v = T(f[1])
     @inbounds for i in plan.nr:-1:1
         v *= q
-        ws.frα[i] = v
+        ws.signal[i] = v
     end
     @inbounds for i in 1:plan.nr
-        ws.frα[plan.nr + i] = f[i] * plan.premult[i]
+        ws.signal[plan.nr + i] = f[i] * plan.premult[i]
     end
 
     # Step 2: FFT to obtain ζ_n of Eq. (29)
     # (conjugated: Julia's sign convention is opposite to Eq. (30)).
-    mul!(ws.spec, plan.rfft_plan, ws.frα)
+    mul!(ws.spectrum, plan.rfft_plan, ws.signal)
 
     # Step 3: multiply by the kernel and keep n < N/2 (Eq. (31)).
     @inbounds for i in 1:plan.nr
-        ws.spec[i] = conj(ws.spec[i]) * plan.Mℓ_t[i, ℓ + 1]
+        ws.spectrum[i] = conj(ws.spectrum[i]) * plan.Mℓ_t[i, ℓ + 1]
     end
-    ws.spec[plan.nr + 1] = zero(Complex{T})
+    ws.spectrum[plan.nr + 1] = zero(Complex{T})
 
     # Steps 4 and 5: inverse FFT and divide by (y/ymin)^(3/2).
     # The real part of the inverse FFT of the zero-padded length-2nr spectrum
     # is half the irfft of its first nr + 1 entries (t = 0 term not halved).
-    mul!(ws.frα, plan.irfft_plan, ws.spec)
+    mul!(ws.signal, plan.irfft_plan, ws.spectrum)
     c = (xmin / ymin)^(3 / 2) * plan.nr
     @inbounds for i in 1:plan.nr
-        g[i] = c * ws.frα[plan.nr + i] * plan.postdiv[i]
+        g[i] = c * ws.signal[plan.nr + i] * plan.postdiv[i]
     end
     return g
 end
@@ -265,16 +268,16 @@ function sbt_small_k!(
     check_args(g, ℓ, f, plan, ws)
     # Eq. (34) with α = 0: the convolution s_m = Σ_n a_{m+n} b_n of Eq. (35),
     # with b_n = x_n³ f_n zero-padded to 2nr, evaluated with FFTs (Eqs. (36)–(38)).
-    ws.frα[1:plan.nr] .= x .^ 3 .* f
-    ws.frα[(plan.nr + 1):end] .= T(0)
-    mul!(ws.spec, plan.rfft_plan, ws.frα)
+    ws.signal[1:plan.nr] .= x .^ 3 .* f
+    ws.signal[(plan.nr + 1):end] .= T(0)
+    mul!(ws.spectrum, plan.rfft_plan, ws.signal)
     @inbounds for i in 1:plan.nr + 1
-        ws.spec[i] = conj(ws.spec[i]) * plan.Âℓ[i, ℓ + 1]
+        ws.spectrum[i] = conj(ws.spectrum[i]) * plan.Âℓ[i, ℓ + 1]
     end
-    mul!(ws.frα, plan.irfft_plan, ws.spec)
-    # g may be view(ws.frα, 1:plan.nr), but each element is read before it is written.
+    mul!(ws.signal, plan.irfft_plan, ws.spectrum)
+    # g may be view(ws.signal, 1:plan.nr), but each element is read before it is written.
     @inbounds for i in 1:plan.nr
-        g[i] = ws.frα[i] * plan.Δρ
+        g[i] = ws.signal[i] * plan.Δρ
     end
     return g
 end
@@ -320,10 +323,9 @@ function sbt!(
     x, xmin, ymin = grids(plan, direction)
     sbt_large_k!(g, ℓ, f, plan, workspace, np, xmin, ymin)
     # The small-k result is left in the first half of the FFT buffer.
-    g_small = view(workspace.frα, 1:plan.nr)
+    g_small = view(workspace.signal, 1:plan.nr)
     sbt_small_k!(g_small, ℓ, f, plan, workspace, x)
     # Switch where the branches' absolute difference is smallest (end of Sec. 4).
-    # A plain loop: argmin with a closure is several times slower.
     minloc, mindiff = 0, typemax(T)
     @inbounds for i in 1:plan.nr
         diff = abs(g[i] - g_small[i])
