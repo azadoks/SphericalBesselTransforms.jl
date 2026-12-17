@@ -11,7 +11,7 @@ using SphericalBesselTransforms
         @test_throws "Input r must be log" sbtfreq(1.0:0.1:10.0)
         @test_throws "Input r must be log" SBTPlan{Float64}(1.0:0.1:10.0; ℓmax = 0, kmax = 10.0)
         plan = SBTPlan{Float64}(collect(logrange(1e-5, 20, 10)); ℓmax = 0, kmax = 10.0)
-        @test_throws "Invalid dir" sbt(0, zeros(10), plan, direction=:foo)
+        @test_throws "outside 0:0" sbt(1, zeros(10), plan)
     end
 
     @testset "sbtfreq" begin
@@ -27,13 +27,13 @@ using SphericalBesselTransforms
         rmin = 1.0 / 1024 / 32
         rmax = 20.0
         r = collect(logrange(rmin, rmax, N))
-        k = sbtfreq(r)
+        k = sbtfreq(r; kmax = 500)
         β = 2.0
         f_true = @. β^3 / 2 * exp(-β * r)
         g_true = @. sqrt(2/π) * β^4 / (k^2 + β^2)^2
-        g_sbt, _ = sbt(0, f_true, r; normalize=true, direction=:forward)
+        g_sbt = sbt(0, f_true, r; kmax = 500, normalize=true)
         @test all(isapprox.(g_sbt, g_true, atol=1e-10))
-        f_sbt, _ = sbt(0, g_sbt, r, normalize=true, direction=:inverse)
+        f_sbt = isbt(0, g_sbt, k; rmax, normalize=true)
         @test all(isapprox.(f_sbt, f_true, atol=1e-1))  # TODO: this is pretty bad
     end
     include("hgh.jl")

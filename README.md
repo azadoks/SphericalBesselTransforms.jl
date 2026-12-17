@@ -21,8 +21,12 @@ julia> f = 0.5 * 2.0^3 * exp.(-2.0 * r);
 # Bessel order / angular momentum
 julia> l = 0;
 
-# transform!
-julia> g, k = sbt(l, f, r);
+# transform, and the k grid it lives on
+julia> g = sbt(l, f, r; kmax = 500);
+julia> k = sbtfreq(r; kmax = 500);
+
+# transform back (r = sbtfreq(k; kmax = 20))
+julia> f2 = isbt(l, g, k; rmax = 20);
 ```
 
 ## Planning an SBT
