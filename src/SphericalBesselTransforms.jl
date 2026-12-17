@@ -2,6 +2,7 @@ module SphericalBesselTransforms
 
 using LinearAlgebra
 using Bessels: sphericalbesselj
+using DocStringExtensions: TYPEDSIGNATURES
 using SpecialFunctions: loggamma
 using FFTW
 
@@ -15,9 +16,9 @@ export sbtfreq
 # spherical Bessel transforms numerically", Comput. Phys. Commun. 180, 332 (2009).
 
 """
-Precompute the convolution kernels for angular momenta `0:ℓmax`:
- - `Mℓ_t` for the large-`k` branch (Eqs. (12)-(24) and (32))
- - `Âℓ` for the small-`k` branch (Eq. (37))
+Precompute the convolution kernels for angular momenta `0:ℓmax`
+ - `Mℓ_t` for the large-``k`` branch (Eqs. (12)-(24) and (32))
+ - `Âℓ` for the small-``k`` branch (Eq. (37))
 """
 function construct_Mℓ_t(ℓmax, nr, Δt, κmin, ρmin, Δρ)
     t = (0:(nr - 1)) .* Δt  # t_n of Eq. (31)
@@ -95,21 +96,38 @@ transforms and can be shared between tasks; scratch space lives in an
 [`SBTWorkspace`](@ref).
 """
 struct SBTPlan{T, P, IP}
+    """Largest angular momentum ``ℓ`` the kernels are built for."""
     ℓmax::Int
-    r::Vector{T}
+    """Logarithmic radial grid."""
+    r::Vector{T}  # nr
+    """First (smallest) point of `r`."""
     rmin::T
+    """Number of grid points."""
     nr::Int
+    """
+    Logarithmic grid spacing ``Δρ = \\log(r_{i+1}/r_i)``; also the spacing of ``\\log k``.
+    """
     Δρ::T
-    k::Vector{T}
+    """Logarithmic ``k`` grid conjugate to `r`, ending at `kmax`."""
+    k::Vector{T}  # nr
+    """First (smallest) point of `k`."""
     kmin::T
-    # Ratios to the first grid point; the same on the r and k grids.
-    # The powers 3/2 come from α = 3/2 in Eqs. (10)–(14).
-    premult::Vector{T}  # nr: (x/xmin)^(3/2) on the input grid
-    postdiv::Vector{T}  # nr: (y/ymin)^(-3/2) on the output grid
-    Mℓ_t::Matrix{Complex{T}}  # nr × (ℓmax + 1), large-k kernel
-    Âℓ::Matrix{Complex{T}}  # (nr + 1) × (ℓmax + 1), small-k kernel
-    rfft_plan::P  # length 2nr → nr + 1
-    irfft_plan::IP  # length nr + 1 → 2nr
+    """
+    Ratios to the first grid point (same on the ``r`` and ``k`` grids).
+    The powers ``3/2`` come from ``α = 3/2`` in Eqs. (10)-(14).
+    ``(x/x_{\\min})^{3/2}`` on the input grid.
+    """
+    premult::Vector{T}  # nr
+    """``(y/y_{\\min})^{-3/2}`` on the output grid."""
+    postdiv::Vector{T}  # nr
+    """Large-``k`` kernel."""
+    Mℓ_t::Matrix{Complex{T}}  # nr × (ℓmax + 1)
+    """Small-``k`` kernel."""
+    Âℓ::Matrix{Complex{T}}  # (nr + 1) × (ℓmax + 1)
+    """FFTW plan for the forward real FFT."""
+    rfft_plan::P  # 2nr → nr + 1
+    """FFTW plan for the inverse real FFT."""
+    irfft_plan::IP  # nr + 1 → 2nr
 end
 
 """
@@ -117,13 +135,23 @@ Scratch buffers for transforms with an [`SBTPlan`](@ref). Each task that
 transforms concurrently needs its own workspace.
 """
 struct SBTWorkspace{T}
-    # Real side of the rfft/irfft pair, length 2nr: the FFT input (f·(x/xmin)^(3/2)
-    # on the extended grid for large k; x³f zero-padded for small k), then the
-    # inverse FFT output.
-    signal::Vector{T}
-    spectrum::Vector{Complex{T}}  # complex side, length nr + 1
+    """
+    Real side of the rfft/irfft pair.
+    Used for both the FFT input
+     - ``f \\cdot (x/x_{\\min})^{3/2}`` on the extended grid for large ``k``
+     - ``x^3 f`` zero-padded for small ``k``
+    and the inverse FFT output.
+    """
+    signal::Vector{T}  # 2nr
+    """Complex side of the rfft/irfft pair."""
+    spectrum::Vector{Complex{T}}  # nr + 1
 end
 
+"""
+$(TYPEDSIGNATURES)
+
+Allocate a workspace for transforms with `plan`.
+"""
 SBTWorkspace(plan::SBTPlan{T}) where {T} = SBTWorkspace{T}(
     zeros(T, 2plan.nr), zeros(Complex{T}, plan.nr + 1)
 )
@@ -168,6 +196,8 @@ function SBTPlan{T}(r::AbstractVector{T}, ℓmax::Int = 10, kmax::T = T(500)) wh
 end
 
 """
+$(TYPEDSIGNATURES)
+
 Construct an `SBTPlan` for radial grid `r`, supporting angular momenta
 `0:ℓmax` and transform frequencies up to `kmax`. `r` must be logarithmically
 spaced.
@@ -185,8 +215,8 @@ function grids(plan::SBTPlan, direction::Symbol)
 end
 
 """
-Compute the spherical Bessel transform of `f` via the large-`k` FFT branch,
-writing the result into `g`. Accurate away from `k = 0`.
+Compute the spherical Bessel transform of `f` via the large-``k`` FFT branch,
+writing the result into `g`. Accurate away from ``k = 0``.
 """
 function sbt_large_k!(
         g::AbstractVector{<:Real},
@@ -254,8 +284,8 @@ function sbt_large_k(
 end
 
 """
-Compute the spherical Bessel transform of `f` via the small-`k` FFT branch,
-writing the result into `g`. Accurate near `k = 0`.
+Compute the spherical Bessel transform of `f` via the small-``k`` FFT branch,
+writing the result into `g`. Accurate near ``k = 0``.
 """
 function sbt_small_k!(
         g::AbstractVector{<:Real},
@@ -297,14 +327,22 @@ function sbt_small_k(
 end
 
 """
-Compute the spherical Bessel transform of order `ℓ` of `f` in place into `g`,
-using `plan`. Blends the small- and large-`k` branches at the point where
-they best agree.
+$(TYPEDSIGNATURES)
 
-`direction` is `:forward` (`r → k`, the default) or `:inverse` (`k → r`).
-`f` is extrapolated as `r^(np + ℓ)` (or `k^(np + ℓ)`) below the first
-grid point for the large-`k` branch. If `normalize`, the result is scaled by
-`sqrt(2/π)`. `g` and `f` must not alias.
+Compute the spherical Bessel transform of order `ℓ` of `f` in place into `g`,
+using `plan`:
+
+```math
+g(k) = \\int_0^\\infty r^2 j_ℓ(kr) f(r) \\, dr
+```
+
+(with ``r`` and ``k`` exchanged for `direction = :inverse`). Blends the small-
+and large-``k`` branches at the point where they best agree.
+
+`direction` is `:forward` (``r → k``, the default) or `:inverse` (``k → r``).
+`f` is extrapolated as ``r^{np + ℓ}`` (or ``k^{np + ℓ}``) below the first
+grid point for the large-``k`` branch. If `normalize`, the result is scaled by
+``\\sqrt{2/π}``. `g` and `f` must not alias.
 
 Scratch space comes from `workspace`, which is allocated if not given; pass an
 [`SBTWorkspace`](@ref) to avoid allocation. Concurrent tasks may share `plan`
@@ -315,7 +353,8 @@ function sbt!(
         ℓ::Integer,
         f::AbstractVector{<:Real},
         plan::SBTPlan{T},
-        np::Integer = 0; normalize = false,
+        np::Integer = 0;
+        normalize = false,
         direction = :forward,
         workspace::SBTWorkspace{T} = SBTWorkspace(plan)
     ) where {T}
@@ -339,6 +378,8 @@ function sbt!(
 end
 
 """
+$(TYPEDSIGNATURES)
+
 Out-of-place version of [`sbt!`](@ref).
 """
 function sbt(
@@ -353,8 +394,10 @@ function sbt(
 end
 
 """
+$(TYPEDSIGNATURES)
+
 Construct an `SBTPlan` for logarithmic grid `r` and return the spherical
-Bessel transform of order `ℓ` of `f`, along with the conjugate `k` grid.
+Bessel transform of order `ℓ` of `f`, along with the conjugate ``k`` grid.
 
 See [`sbt!`](@ref) for the meaning of `np` and remaining `kwargs`.
 """
@@ -362,7 +405,8 @@ function sbt(
         ℓ::Integer,
         f::AbstractVector{<:Real},
         r::AbstractVector{<:Real};
-        kmax = 500, np = 0,
+        kmax = 500,
+        np = 0,
         kwargs...
     )
     T = float(eltype(r))
