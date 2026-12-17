@@ -301,7 +301,7 @@ function sbt_large_k!(
     # The real part of the inverse FFT of the zero-padded length-2nr spectrum
     # is half the irfft of its first nr + 1 entries (t = 0 term not halved).
     mul!(ws.signal, plan.irfft_plan, ws.spectrum)
-    c = (xmin / ymin)^(3 / 2) * plan.nr
+    c = (xmin / ymin)^(T(3) / 2) * plan.nr
     @inbounds for i in 1:plan.nr
         g[i] = c * ws.signal[plan.nr + i] * plan.postdiv[i]
     end
@@ -412,7 +412,7 @@ function sbt!(
             minloc, mindiff = i, diff
         end
     end
-    copy!(view(g, 1:minloc), view(g_small, 1:minloc))
+    copyto!(g, 1, g_small, 1, minloc)
     normalize && (g .*= sqrt(2 / T(π)))
     return g
 end
