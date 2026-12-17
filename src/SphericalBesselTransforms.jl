@@ -94,7 +94,7 @@ grid, holding FFT plans and convolution kernels. A plan is read-only during
 transforms and can be shared between tasks; scratch space lives in an
 [`SBTWorkspace`](@ref).
 """
-struct SBTPlan{T}
+struct SBTPlan{T, P, IP}
     ℓmax::Int
     r::Vector{T}
     rmin::T
@@ -104,13 +104,12 @@ struct SBTPlan{T}
     kmin::T
     # Ratios to the first grid point; the same on the r and k grids.
     # The powers 3/2 come from α = 3/2 in Eqs. (10)–(14).
-    extrap::Vector{T}  # nr: x/xmin on the extension below xmin (Sec. 4)
-    premult::Vector{T}  # 2nr: (x/xmin)^(3/2) on the extended grid
+    premult::Vector{T}  # nr: (x/xmin)^(3/2) on the input grid
     postdiv::Vector{T}  # nr: (y/ymin)^(-3/2) on the output grid
     Mℓ_t::Matrix{Complex{T}}  # nr × (ℓmax + 1), large-k kernel
     Âℓ::Matrix{Complex{T}}  # (nr + 1) × (ℓmax + 1), small-k kernel
-    rfft_plan  # length 2nr → nr + 1
-    irfft_plan  # length nr + 1 → 2nr
+    rfft_plan::P  # length 2nr → nr + 1
+    irfft_plan::IP  # length nr + 1 → 2nr
 end
 
 """
@@ -147,8 +146,7 @@ function SBTPlan{T}(r::AbstractVector{T}, ℓmax::Int = 10, kmax::T = T(500)) wh
     nr = length(r)
     k = sbtfreq(r, kmax)
 
-    extrap = exp.(Δρ .* (-nr:-1))
-    premult = exp.(3 / 2 * Δρ .* (-nr:(nr - 1)))
+    premult = exp.(3 / 2 * Δρ .* (0:(nr - 1)))
     postdiv = exp.(-3 / 2 * Δρ .* (0:(nr - 1)))
 
     Δt = 2π / (2nr * Δρ)  # Δρ Δt = 2π/N with N = 2nr, after Eq. (30)
@@ -157,11 +155,11 @@ function SBTPlan{T}(r::AbstractVector{T}, ℓmax::Int = 10, kmax::T = T(500)) wh
     rfft_plan = plan_rfft(zeros(T, 2nr))
     irfft_plan = plan_irfft(zeros(Complex{T}, nr + 1), 2nr)
 
-    return SBTPlan{T}(
+    return SBTPlan{T, typeof(rfft_plan), typeof(irfft_plan)}(
         ℓmax,
         r, minimum(r), nr, Δρ,
         k, minimum(k),
-        extrap, premult, postdiv,
+        premult, postdiv,
         Mℓ_t, Âℓ,
         rfft_plan, irfft_plan
     )
@@ -173,7 +171,7 @@ Construct an `SBTPlan` for radial grid `r`, supporting angular momenta
 spaced.
 """
 function SBTPlan(r::AbstractVector, ℓmax = 10, kmax = 500)
-    T = promote_type(eltype(r), typeof(kmax))
+    T = float(promote_type(eltype(r), typeof(kmax)))
     return SBTPlan{T}(convert.(T, r), ℓmax, convert(T, kmax))
 end
 
@@ -189,9 +187,9 @@ Compute the spherical Bessel transform of `f` via the large-`k` FFT branch,
 writing the result into `g`. Accurate away from `k = 0`.
 """
 function sbt_large_k!(
-        g::AbstractVector{T},
+        g::AbstractVector{<:Real},
         ℓ::Integer,
-        f::AbstractVector{T},
+        f::AbstractVector{<:Real},
         plan::SBTPlan{T},
         ws::SBTWorkspace{T},
         np::Integer,
@@ -203,12 +201,17 @@ function sbt_large_k!(
     # on the input grid extended below xmin.
 
     # Step 1: multiply f by (x/xmin)^(3/2).
-    # Below xmin, f is extrapolated as C x^(np + ℓ) (Sec. 4).
-    @inbounds for i in 1:plan.nr
-        ws.frα[i] = f[1] * plan.extrap[i]^(np + ℓ) * plan.premult[i]
+    # Below xmin, f is extrapolated as C x^(np + ℓ) (Sec. 4): at the extension
+    # points x_i = xmin exp(-(nr + 1 - i)Δρ), f·(x/xmin)^(3/2) is
+    # f[1] exp(-(np + ℓ + 3/2)(nr + 1 - i)Δρ), built here as a running product.
+    q = exp(-(np + ℓ + T(3) / 2) * plan.Δρ)
+    v = T(f[1])
+    @inbounds for i in plan.nr:-1:1
+        v *= q
+        ws.frα[i] = v
     end
     @inbounds for i in 1:plan.nr
-        ws.frα[plan.nr + i] = f[i] * plan.premult[plan.nr + i]
+        ws.frα[plan.nr + i] = f[i] * plan.premult[i]
     end
 
     # Step 2: FFT to obtain ζ_n of Eq. (29)
@@ -237,7 +240,7 @@ Out-of-place version of [`sbt_large_k!`](@ref).
 """
 function sbt_large_k(
         ℓ::Integer,
-        f::AbstractVector{T},
+        f::AbstractVector{<:Real},
         plan::SBTPlan{T},
         np::Integer,
         direction::Symbol
@@ -252,9 +255,9 @@ Compute the spherical Bessel transform of `f` via the small-`k` FFT branch,
 writing the result into `g`. Accurate near `k = 0`.
 """
 function sbt_small_k!(
-        g::AbstractVector{T},
+        g::AbstractVector{<:Real},
         ℓ::Integer,
-        f::AbstractVector{T},
+        f::AbstractVector{<:Real},
         plan::SBTPlan{T},
         ws::SBTWorkspace{T},
         x::AbstractVector{T}
@@ -281,7 +284,7 @@ Out-of-place version of [`sbt_small_k!`](@ref).
 """
 function sbt_small_k(
         ℓ::Integer,
-        f::AbstractVector{T},
+        f::AbstractVector{<:Real},
         plan::SBTPlan{T},
         direction::Symbol
     ) where {T}
@@ -305,9 +308,9 @@ Scratch space comes from `workspace`, which is allocated if not given; pass an
 but each needs its own workspace.
 """
 function sbt!(
-        g::AbstractVector{T},
+        g::AbstractVector{<:Real},
         ℓ::Integer,
-        f::AbstractVector{T},
+        f::AbstractVector{<:Real},
         plan::SBTPlan{T},
         np::Integer = 0; normalize = false,
         direction = :forward,
@@ -320,7 +323,14 @@ function sbt!(
     g_small = view(workspace.frα, 1:plan.nr)
     sbt_small_k!(g_small, ℓ, f, plan, workspace, x)
     # Switch where the branches' absolute difference is smallest (end of Sec. 4).
-    minloc = argmin(i -> abs(g[i] - g_small[i]), 1:plan.nr)
+    # A plain loop: argmin with a closure is several times slower.
+    minloc, mindiff = 0, typemax(T)
+    @inbounds for i in 1:plan.nr
+        diff = abs(g[i] - g_small[i])
+        if diff < mindiff
+            minloc, mindiff = i, diff
+        end
+    end
     copy!(view(g, 1:minloc), view(g_small, 1:minloc))
     normalize && (g .*= sqrt(2 / T(π)))
     return g
@@ -331,7 +341,7 @@ Out-of-place version of [`sbt!`](@ref).
 """
 function sbt(
         ℓ::Integer,
-        f::AbstractVector{T},
+        f::AbstractVector{<:Real},
         plan::SBTPlan{T},
         np::Integer = 0;
         kwargs...
@@ -348,12 +358,13 @@ See [`sbt!`](@ref) for the meaning of `np` and remaining `kwargs`.
 """
 function sbt(
         ℓ::Integer,
-        f::AbstractVector{T},
-        r::AbstractVector{T};
+        f::AbstractVector{<:Real},
+        r::AbstractVector{<:Real};
         kmax = 500, np = 0,
         kwargs...
-    ) where {T}
-    plan = SBTPlan{T}(r, ℓ, convert(T, kmax))
+    )
+    T = float(eltype(r))
+    plan = SBTPlan{T}(convert(AbstractVector{T}, r), ℓ, convert(T, kmax))
     return sbt(ℓ, f, plan, np; kwargs...), plan.k
 end
 
