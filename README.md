@@ -34,8 +34,9 @@ julia> lmax=5; kmax=500.0;
 julia> r = collect(logrange(1e-5, 20, 1000));
 julia> f = [0.5 * beta^3 * exp(-beta * ri) for ri in r, beta in (2, 3, 4)];
 
-# create the SBT plan
-julia> plan = SBTPlan(r, lmax, kmax)
+# create the SBT plan, from the grid or from its parameters
+julia> plan = SBTPlan(r; ℓmax = lmax, kmax)
+julia> plan = SBTPlan(1e-5, 20, 1000; ℓmax = lmax, kmax)
 
 # perform many transforms
 julia> g = [sbt(0, f[:,i], plan) for i in axes(f, 2)]

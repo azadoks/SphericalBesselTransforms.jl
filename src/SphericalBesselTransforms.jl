@@ -58,35 +58,42 @@ end
 Throw an error unless `r` is an increasing, logarithmically spaced grid.
 """
 function check_log_grid(r)
+    if length(r) < 2 || minimum(r) <= 0
+        throw(ArgumentError("Input r must have at least 2 points, all positive"))
+    end
     @static if VERSION < v"1.11"
         gridcheck = all(r .≈ exp.(range(log(minimum(r)), log(maximum(r)), length(r))))
     else
         gridcheck = all(r .≈ logrange(minimum(r), maximum(r), length(r)))
     end
     if !gridcheck
-        error("Input r must be logarithmically spaced")
+        throw(ArgumentError("Input r must be logarithmically spaced and increasing"))
     end
     return nothing
 end
 
-# ρmin, Δρ and κmin for the logarithmic grid r and the k grid ending at kmax.
-# The k grid has the same spacing as r (Δκ = Δρ, Sec. 3).
+# ρmin, Δρ and κmin for the logarithmic grid r, and the k grid ending at kmax.
+# The k grid has the same spacing as r (Δκ = Δρ, Sec. 3). r is not checked here.
 function log_grids(r, kmax)
-    check_log_grid(r)
     ρmin = log(minimum(r))
     ρmax = log(maximum(r))
     Δρ = (ρmax - ρmin) / (length(r) - 1)
     κmin = log(kmax) - (ρmax - ρmin)
-    return ρmin, Δρ, κmin
+    k = exp.(κmin .+ (0:(length(r) - 1)) .* Δρ)
+    return ρmin, Δρ, κmin, k
 end
 
 """
-Return the logarithmic `k` grid conjugate to a logarithmic radial grid `r`,
-with maximum value `kmax`.
+$(TYPEDSIGNATURES)
+
+Return the logarithmic ``k`` grid conjugate to a logarithmic radial grid `r`,
+with maximum value `kmax`: ``k_i = k_{\\max} \\, r_i / r_{\\max}``.
+The grid has the precision of `r`: `float(eltype(r))`.
 """
-function sbtfreq(r, kmax = 500)
-    _, Δρ, κmin = log_grids(r, kmax)
-    return exp.(κmin .+ (0:(length(r) - 1)) .* Δρ)
+function sbtfreq(r::AbstractVector{<:Real}; kmax::Real = 500)
+    check_log_grid(r)
+    T = float(eltype(r))
+    return log_grids(float.(r), T(kmax))[4]
 end
 
 """
@@ -171,10 +178,31 @@ function check_args(g, ℓ, f, plan::SBTPlan, ws::SBTWorkspace)
     return nothing
 end
 
-function SBTPlan{T}(r::AbstractVector{T}, ℓmax::Int = 10, kmax::T = T(500)) where {T}
-    ρmin, Δρ, κmin = log_grids(r, kmax)
+"""
+$(TYPEDSIGNATURES)
+
+Construct an `SBTPlan` for the logarithmic radial grid `r`, supporting angular
+momenta `0:ℓmax` and the conjugate ``k`` grid ending at `kmax` (see
+[`sbtfreq`](@ref)). `r` must be increasing and logarithmically spaced; it is
+copied.
+
+The plan works in precision `T`: `float(eltype(r))` unless given as
+`SBTPlan{T}(r; ...)`. `T` must be `Float32` or `Float64` (FFTW).
+"""
+SBTPlan(r::AbstractVector{<:Real}; kwargs...) = SBTPlan{float(eltype(r))}(r; kwargs...)
+
+function SBTPlan{T}(
+        r::AbstractVector{<:Real}; ℓmax::Integer = 10, kmax::Real = 500
+    ) where {T}
+    T in (Float32, Float64) ||
+        throw(ArgumentError("SBTPlan supports Float32 and Float64 (FFTW), got $T"))
+    ℓmax >= 0 || throw(ArgumentError("ℓmax must be non-negative, got $ℓmax"))
+    kmax > 0 || throw(ArgumentError("kmax must be positive, got $kmax"))
+
+    check_log_grid(r)
+    r = Vector{T}(r)
+    ρmin, Δρ, κmin, k = log_grids(r, T(kmax))
     nr = length(r)
-    k = sbtfreq(r, kmax)
 
     premult = exp.(3 / 2 * Δρ .* (0:(nr - 1)))
     postdiv = exp.(-3 / 2 * Δρ .* (0:(nr - 1)))
@@ -186,7 +214,7 @@ function SBTPlan{T}(r::AbstractVector{T}, ℓmax::Int = 10, kmax::T = T(500)) wh
     irfft_plan = plan_irfft(zeros(Complex{T}, nr + 1), 2nr)
 
     return SBTPlan{T, typeof(rfft_plan), typeof(irfft_plan)}(
-        ℓmax,
+        Int(ℓmax),
         r, minimum(r), nr, Δρ,
         k, minimum(k),
         premult, postdiv,
@@ -198,13 +226,25 @@ end
 """
 $(TYPEDSIGNATURES)
 
-Construct an `SBTPlan` for radial grid `r`, supporting angular momenta
-`0:ℓmax` and transform frequencies up to `kmax`. `r` must be logarithmically
-spaced.
+Construct an `SBTPlan` on the logarithmic grid of `nr` points from `rmin` to
+`rmax`. The precision is `float(promote_type(typeof(rmin), typeof(rmax)))`
+unless given as `SBTPlan{T}(rmin, rmax, nr; ...)`. Keywords as for
+`SBTPlan(r; ℓmax, kmax)`.
 """
-function SBTPlan(r::AbstractVector, ℓmax = 10, kmax = 500)
-    T = float(promote_type(eltype(r), typeof(kmax)))
-    return SBTPlan{T}(convert.(T, r), ℓmax, convert(T, kmax))
+function SBTPlan(rmin::Real, rmax::Real, nr::Integer; kwargs...)
+    T = float(promote_type(typeof(rmin), typeof(rmax)))
+    return SBTPlan{T}(rmin, rmax, nr; kwargs...)
+end
+
+function SBTPlan{T}(rmin::Real, rmax::Real, nr::Integer; kwargs...) where {T}
+    0 < rmin < rmax || throw(ArgumentError("need 0 < rmin < rmax, got $rmin and $rmax"))
+    nr >= 2 || throw(ArgumentError("nr must be at least 2, got $nr"))
+    r = @static if VERSION < v"1.11"
+        exp.(range(log(T(rmin)), log(T(rmax)), nr))
+    else
+        logrange(T(rmin), T(rmax), nr)
+    end
+    return SBTPlan{T}(r; kwargs...)
 end
 
 # Input grid, its first point, and the first point of the output grid.
@@ -409,8 +449,7 @@ function sbt(
         np = 0,
         kwargs...
     )
-    T = float(eltype(r))
-    plan = SBTPlan{T}(convert(AbstractVector{T}, r), ℓ, convert(T, kmax))
+    plan = SBTPlan(r; ℓmax = ℓ, kmax)
     return sbt(ℓ, f, plan, np; kwargs...), plan.k
 end
 
