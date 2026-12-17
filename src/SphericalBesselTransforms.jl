@@ -15,9 +15,9 @@ export sbtfreq
 # spherical Bessel transforms numerically", Comput. Phys. Commun. 180, 332 (2009).
 
 """
-Precompute the convolution kernels for angular momenta `0:ℓmax`: `Mℓ_t` for
-the large-`k` branch (Eqs. (12)–(24) and (32)) and `Âℓ` for the small-`k`
-branch (Eq. (37)).
+Precompute the convolution kernels for angular momenta `0:ℓmax`:
+ - `Mℓ_t` for the large-`k` branch (Eqs. (12)-(24) and (32))
+ - `Âℓ` for the small-`k` branch (Eq. (37))
 """
 function construct_Mℓ_t(ℓmax, nr, Δt, κmin, ρmin, Δρ)
     t = (0:(nr - 1)) .* Δt  # t_n of Eq. (31)
@@ -194,24 +194,25 @@ function sbt_large_k!(
         f::AbstractVector{T},
         plan::SBTPlan{T},
         ws::SBTWorkspace{T},
-        np_in::Integer,
+        np::Integer,
         xmin::T,
         ymin::T
     ) where {T}
     check_args(g, ℓ, f, plan, ws)
-    # The steps listed after Eq. (32), on the input grid extended below xmin.
+    # The steps listed after Eq. (32),
+    # on the input grid extended below xmin.
 
-    # Step 1: multiply f by (x/xmin)^(3/2). Below xmin, f is extrapolated as
-    # C x^(np_in + ℓ) (Sec. 4).
+    # Step 1: multiply f by (x/xmin)^(3/2).
+    # Below xmin, f is extrapolated as C x^(np + ℓ) (Sec. 4).
     @inbounds for i in 1:plan.nr
-        ws.frα[i] = f[1] * plan.extrap[i]^(np_in + ℓ) * plan.premult[i]
+        ws.frα[i] = f[1] * plan.extrap[i]^(np + ℓ) * plan.premult[i]
     end
     @inbounds for i in 1:plan.nr
         ws.frα[plan.nr + i] = f[i] * plan.premult[plan.nr + i]
     end
 
-    # Step 2: FFT to obtain ζ_n of Eq. (29) (conjugated: Julia's sign
-    # convention is opposite to Eq. (30)).
+    # Step 2: FFT to obtain ζ_n of Eq. (29)
+    # (conjugated: Julia's sign convention is opposite to Eq. (30)).
     mul!(ws.spec, plan.rfft_plan, ws.frα)
 
     # Step 3: multiply by the kernel and keep n < N/2 (Eq. (31)).
@@ -238,12 +239,12 @@ function sbt_large_k(
         ℓ::Integer,
         f::AbstractVector{T},
         plan::SBTPlan{T},
-        np_in::Integer,
+        np::Integer,
         direction::Symbol
     ) where {T}
     g = zeros(T, plan.nr)
     _, xmin, ymin = grids(plan, direction)
-    return sbt_large_k!(g, ℓ, f, plan, SBTWorkspace(plan), np_in, xmin, ymin)
+    return sbt_large_k!(g, ℓ, f, plan, SBTWorkspace(plan), np, xmin, ymin)
 end
 
 """
@@ -268,8 +269,7 @@ function sbt_small_k!(
         ws.spec[i] = conj(ws.spec[i]) * plan.Âℓ[i, ℓ + 1]
     end
     mul!(ws.frα, plan.irfft_plan, ws.spec)
-    # g may be view(ws.frα, 1:plan.nr),
-    # but each element is read before it is written.
+    # g may be view(ws.frα, 1:plan.nr), but each element is read before it is written.
     @inbounds for i in 1:plan.nr
         g[i] = ws.frα[i] * plan.Δρ
     end
@@ -296,7 +296,7 @@ using `plan`. Blends the small- and large-`k` branches at the point where
 they best agree.
 
 `direction` is `:forward` (`r → k`, the default) or `:inverse` (`k → r`).
-`f` is extrapolated as `r^(np_in + ℓ)` (or `k^(np_in + ℓ)`) below the first
+`f` is extrapolated as `r^(np + ℓ)` (or `k^(np + ℓ)`) below the first
 grid point for the large-`k` branch. If `normalize`, the result is scaled by
 `sqrt(2/π)`. `g` and `f` must not alias.
 
@@ -309,13 +309,13 @@ function sbt!(
         ℓ::Integer,
         f::AbstractVector{T},
         plan::SBTPlan{T},
-        np_in::Integer = 1; normalize = false,
+        np::Integer = 1; normalize = false,
         direction = :forward,
         workspace::SBTWorkspace{T} = SBTWorkspace(plan)
     ) where {T}
     Base.mightalias(g, f) && throw(ArgumentError("g and f must not alias"))
     x, xmin, ymin = grids(plan, direction)
-    sbt_large_k!(g, ℓ, f, plan, workspace, np_in, xmin, ymin)
+    sbt_large_k!(g, ℓ, f, plan, workspace, np, xmin, ymin)
     # The small-k result is left in the first half of the FFT buffer.
     g_small = view(workspace.frα, 1:plan.nr)
     sbt_small_k!(g_small, ℓ, f, plan, workspace, x)
@@ -333,27 +333,27 @@ function sbt(
         ℓ::Integer,
         f::AbstractVector{T},
         plan::SBTPlan{T},
-        np_in::Integer = 1; kwargs...
+        np::Integer = 1; kwargs...
     ) where {T}
     g = zeros(T, plan.nr)
-    return sbt!(g, ℓ, f, plan, np_in; kwargs...)
+    return sbt!(g, ℓ, f, plan, np; kwargs...)
 end
 
 """
 Construct an `SBTPlan` for logarithmic grid `r` and return the spherical
 Bessel transform of order `ℓ` of `f`, along with the conjugate `k` grid.
 
-See [`sbt!`](@ref) for the meaning of `np_in` and remaining `kwargs`.
+See [`sbt!`](@ref) for the meaning of `np` and remaining `kwargs`.
 """
 function sbt(
         ℓ::Integer,
         f::AbstractVector{T},
         r::AbstractVector{T};
-        kmax = 500, np_in = 1,
+        kmax = 500, np = 1,
         kwargs...
     ) where {T}
     plan = SBTPlan{T}(r, ℓ, convert(T, kmax))
-    return sbt(ℓ, f, plan, np_in; kwargs...), plan.k
+    return sbt(ℓ, f, plan, np; kwargs...), plan.k
 end
 
 end # module SphericalBesselTransforms
