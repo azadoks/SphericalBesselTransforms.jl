@@ -2,24 +2,31 @@ module SphericalBesselTransforms
 
 using LinearAlgebra
 using Bessels: sphericalbesselj
-using SpecialFunctions: gamma
+using SpecialFunctions: loggamma
 using FFTW
 
 export SBTPlan
+export SBTWorkspace
 export sbt!
 export sbt
 export sbtfreq
 
-@inbounds function construct_Mℓ_t(ℓmax, nr, Δt, κmin, ρmin, Δρ)
+"""
+Precompute the FFT convolution kernels `Mℓ_t` (large-`k` branch) and `M̄ℓ_t`
+(small-`k` branch) for angular momenta `0:ℓmax`.
+"""
+function construct_Mℓ_t(ℓmax, nr, Δt, κmin, ρmin, Δρ)
     t = collect(0:(nr - 1)) * Δt
     Mℓ_t = zeros(Complex{Float64}, nr, ℓmax + 1)
 
     # ℓ=0
     # Eq.(19)
-    Φ₁ = imag.(log.(gamma.(1 / 2 .- im * t)))
+    Φ₁ = imag.(loggamma.(1 / 2 .- im * t))
     Φ₂ = -atan.(tanh.(π * t / 2))
+    # Talman halves the t = 0 term here.
+    # The large-k branch's irfft does that implicitly,
+    # so we do not halve it.
     Mℓ_t[:, 1] .= sqrt(π / 2) * exp.(im * (Φ₁ + Φ₂)) / nr
-    Mℓ_t[1, 1] /= 2
     Mℓ_t[:, 1] .*= exp.(im * t * (κmin + ρmin))
 
     # ℓ=1
@@ -46,17 +53,26 @@ export sbtfreq
 end
 
 """
-Return the `k` values corresponding to a logarithmic grid `r`.
+Throw an error unless `r` is an increasing, logarithmically spaced grid.
 """
-function sbtfreq(r, kmax = 500)
+function check_log_grid(r)
     @static if VERSION < v"1.11"
-        gridcheck = all(r .≈ exp.(range(log(first(r)), log(last(r)), length(r))))
+        gridcheck = all(r .≈ exp.(range(log(minimum(r)), log(maximum(r)), length(r))))
     else
         gridcheck = all(r .≈ logrange(minimum(r), maximum(r), length(r)))
     end
     if !gridcheck
         error("Input r must be logarithmically spaced")
     end
+    return nothing
+end
+
+"""
+Return the logarithmic `k` grid conjugate to a logarithmic radial grid `r`,
+with maximum value `kmax`.
+"""
+function sbtfreq(r, kmax = 500)
+    check_log_grid(r)
     ρmin = log(minimum(r))
     ρmax = log(maximum(r))
     Δρ = (ρmax - ρmin) / (length(r) - 1)
@@ -65,6 +81,12 @@ function sbtfreq(r, kmax = 500)
     return exp(κmin) * exp.(collect(0:(length(r) - 1)) .* Δρ)
 end
 
+"""
+Precomputed plan for spherical Bessel transforms on a logarithmic radial
+grid, holding FFT plans and convolution kernels. A plan is read-only during
+transforms and can be shared between tasks; scratch space lives in an
+[`SBTWorkspace`](@ref).
+"""
 struct SBTPlan{T}
     ℓmax::Int
     r::Vector{T}
@@ -80,27 +102,32 @@ struct SBTPlan{T}
     r32::Vector{T} # r^(3/2)
     rmin32::T # rmin^(3/2)
     rext32::Vector{T} # rext^(3/2)
-    large_k_rfft_plan
-    large_k_ifft_plan
-    small_k_rfft_plan
-    small_k_irfft_plan
-    rfft_result_cache::Vector{Complex{T}}
-    ifft_result_cache::Vector{Complex{T}}
-    irfft_result_cache::Vector{T}
-    frα_cache::Vector{T}
-    yeM_cache::Vector{Complex{T}}
-    g_cache::Vector{T}
+    rfft_plan  # length 2nr → nr + 1
+    irfft_plan  # length nr + 1 → 2nr
 end
 
-function SBTPlan{T}(r::AbstractVector{T}, ℓmax::Int = 10, kmax::T = 500) where {T}
-    @static if VERSION < v"1.11"
-        gridcheck = all(r .≈ exp.(range(log(first(r)), log(last(r)), length(r))))
-    else
-        gridcheck = all(r .≈ logrange(minimum(r), maximum(r), length(r)))
+"""
+Scratch buffers for transforms with an [`SBTPlan`](@ref). Each task that
+transforms concurrently needs its own workspace.
+"""
+struct SBTWorkspace{T}
+    frα::Vector{T}  # 2nr: FFT input, then output
+    spec::Vector{Complex{T}}  # nr + 1: spectrum
+end
+
+SBTWorkspace(plan::SBTPlan{T}) where {T} = SBTWorkspace{T}(
+    zeros(T, 2plan.nr), zeros(Complex{T}, plan.nr + 1)
+)
+
+function check_workspace(plan::SBTPlan, ws::SBTWorkspace)
+    if length(ws.frα) != 2plan.nr || length(ws.spec) != plan.nr + 1
+        throw(DimensionMismatch("workspace does not match plan (nr = $(plan.nr))"))
     end
-    if !gridcheck
-        error("Input r must be logarithmically spaced")
-    end
+    return nothing
+end
+
+function SBTPlan{T}(r::AbstractVector{T}, ℓmax::Int = 10, kmax::T = T(500)) where {T}
+    check_log_grid(r)
     nr = length(r)
     rmin = minimum(r)
 
@@ -119,25 +146,14 @@ function SBTPlan{T}(r::AbstractVector{T}, ℓmax::Int = 10, kmax::T = 500) where
     Δt = 2π / (2nr * Δρ)
     Mℓ_t, M̄ℓ_t = construct_Mℓ_t(ℓmax, nr, Δt, κmin, ρmin, Δρ)
 
-    # Profiling showed that these are very expensive to compute
+    # Profiling showed that these are expensive to compute
     # in the sbt function, so we precompute them here.
     r32 = r .^ (3 / 2)
     rmin32 = rmin^(3 / 2)
     rext32 = rext .^ (3 / 2)
 
-    large_k_rfft_plan = plan_rfft(zeros(T, 2nr))
-    large_k_ifft_plan = plan_ifft(zeros(Complex{T}, 2nr))
-
-    small_k_rfft_plan = plan_rfft(zeros(T, 2nr))
-    small_k_irfft_plan = plan_irfft(zeros(Complex{T}, nr + 1), 2nr)
-
-    rfft_result_cache = zeros(Complex{T}, nr + 1)
-    ifft_result_cache = zeros(Complex{T}, 2nr)
-    irfft_result_cache = zeros(T, 2nr)
-
-    frα_cache = zeros(T, 2nr)
-    yeM_cache = zeros(Complex{T}, 2nr)
-    g_cache = zeros(T, nr)
+    rfft_plan = plan_rfft(zeros(T, 2nr))
+    irfft_plan = plan_irfft(zeros(Complex{T}, nr + 1), 2nr)
 
     return SBTPlan{T}(
         ℓmax,
@@ -146,65 +162,81 @@ function SBTPlan{T}(r::AbstractVector{T}, ℓmax::Int = 10, kmax::T = 500) where
         rext, post_div_fac,
         Mℓ_t, M̄ℓ_t,
         r32, rmin32, rext32,
-        large_k_rfft_plan, large_k_ifft_plan,
-        small_k_rfft_plan, small_k_irfft_plan,
-        rfft_result_cache, ifft_result_cache, irfft_result_cache,
-        frα_cache, yeM_cache, g_cache
+        rfft_plan, irfft_plan
     )
 end
 
+"""
+Construct an `SBTPlan` for radial grid `r`, supporting angular momenta
+`0:ℓmax` and transform frequencies up to `kmax`. `r` must be logarithmically
+spaced.
+"""
 function SBTPlan(r::AbstractVector, ℓmax = 10, kmax = 500)
     T = promote_type(eltype(r), typeof(kmax))
     return SBTPlan{T}(convert.(T, r), ℓmax, convert(T, kmax))
 end
 
-@inbounds function sbt_large_k!(
+"""
+Compute the spherical Bessel transform of `f` via the large-`k` FFT branch,
+writing the result into `g`. Accurate away from `k = 0`.
+"""
+function sbt_large_k!(
         g::AbstractVector{T},
         ℓ::Integer,
         f::AbstractVector{T},
         plan::SBTPlan{T},
+        ws::SBTWorkspace{T},
         np_in::Integer,
         direction::Symbol,
         normalize::Bool
     ) where {T}
+    check_workspace(plan, ws)
+
     # Follows the procedure outlined in Sec.(3) of the paper following Eq.(32)
     sqrt_2_over_π = normalize ? sqrt(2 / T(π)) : T(1)
     if direction == :forward
         rmin = plan.rmin
         kmin = plan.kmin
-        C = f[1] / plan.rmin^(np_in + ℓ)
     elseif direction == :inverse
         rmin = plan.kmin
         kmin = plan.rmin
-        C = f[1] / plan.kmin^(np_in + ℓ)
     else
         error("Invalid direction: $direction")
     end
+
     # Step 1
-    for i in 1:plan.nr
-        plan.frα_cache[i] = C * plan.rext[i]^(np_in + ℓ) * plan.rext32[i] / plan.rmin32
+    @inbounds for i in 1:plan.nr
+        ws.frα[i] = (
+            f[1] * (plan.rext[i] / plan.rmin)^(np_in + ℓ) * plan.rext32[i] / plan.rmin32
+        )
     end
-    for i in 1:plan.nr
-        plan.frα_cache[plan.nr + i] = f[i] * plan.r32[i] / plan.rmin32
+    @inbounds for i in 1:plan.nr
+        ws.frα[plan.nr + i] = f[i] * plan.r32[i] / plan.rmin32
     end
 
     # Step 2
-    mul!(plan.rfft_result_cache, plan.large_k_rfft_plan, plan.frα_cache)
+    mul!(ws.spec, plan.rfft_plan, ws.frα)
 
     # Step 3
-    for i in 1:plan.nr
-        plan.yeM_cache[i] = conj(plan.rfft_result_cache[i]) * plan.Mℓ_t[i, ℓ + 1]
+    @inbounds for i in 1:plan.nr
+        ws.spec[i] = conj(ws.spec[i]) * plan.Mℓ_t[i, ℓ + 1]
     end
+    ws.spec[plan.nr + 1] = zero(Complex{T})
 
     # Steps 4 and 5
-    mul!(plan.ifft_result_cache, plan.large_k_ifft_plan, plan.yeM_cache)
-    c = (rmin / kmin)^(3 / 2) * 2plan.nr * sqrt_2_over_π
-    for i in 1:plan.nr
-        g[i] = c * real(plan.ifft_result_cache[plan.nr + i]) * plan.post_div_fac[i]
+    # The real part of the inverse FFT of the zero-padded length-2nr spectrum
+    # is half the irfft of its first nr + 1 entries (t = 0 term not halved).
+    mul!(ws.frα, plan.irfft_plan, ws.spec)
+    c = (rmin / kmin)^(3 / 2) * plan.nr * sqrt_2_over_π
+    @inbounds for i in 1:plan.nr
+        g[i] = c * ws.frα[plan.nr + i] * plan.post_div_fac[i]
     end
     return g
 end
 
+"""
+Out-of-place version of [`sbt_large_k!`](@ref).
+"""
 function sbt_large_k(
         ℓ::Integer,
         f::AbstractVector{T},
@@ -214,43 +246,48 @@ function sbt_large_k(
         normalize::Bool
     ) where {T}
     g = zeros(T, plan.nr)
-    return sbt_large_k!(g, ℓ, f, plan, np_in, direction, normalize)
+    return sbt_large_k!(g, ℓ, f, plan, SBTWorkspace(plan), np_in, direction, normalize)
 end
 
-@inbounds function sbt_small_k!(
+"""
+Compute the spherical Bessel transform of `f` via the small-`k` FFT branch,
+writing the result into `g`. Accurate near `k = 0`.
+"""
+function sbt_small_k!(
         g::AbstractVector{T},
         ℓ::Integer,
         f::AbstractVector{T},
         plan::SBTPlan{T},
+        ws::SBTWorkspace{T},
         direction::Symbol,
         normalize::Bool
     ) where {T}
+    check_workspace(plan, ws)
     sqrt_2_over_π = normalize ? sqrt(2 / T(π)) : T(1)
     if direction == :forward
-        plan.frα_cache[1:plan.nr] .= plan.r .^ 3 .* f
+        ws.frα[1:plan.nr] .= plan.r .^ 3 .* f
     elseif direction == :inverse
-        plan.frα_cache[1:plan.nr] .= plan.k .^ 3 .* f
+        ws.frα[1:plan.nr] .= plan.k .^ 3 .* f
     else
         error("Invalid direction: $direction")
     end
-    plan.frα_cache[(plan.nr + 1):end] .= T(0)
-    mul!(plan.rfft_result_cache, plan.small_k_rfft_plan, plan.frα_cache)
-    for i in 1:plan.nr + 1
-        plan.yeM_cache[i] = (
-            conj(plan.rfft_result_cache[i]) * plan.M̄ℓ_t[i, ℓ + 1] * sqrt_2_over_π
-        )
+    ws.frα[(plan.nr + 1):end] .= T(0)
+    mul!(ws.spec, plan.rfft_plan, ws.frα)
+    @inbounds for i in 1:plan.nr + 1
+        ws.spec[i] = conj(ws.spec[i]) * plan.M̄ℓ_t[i, ℓ + 1] * sqrt_2_over_π
     end
-    mul!(
-        plan.irfft_result_cache,
-        plan.small_k_irfft_plan,
-        view(plan.yeM_cache, 1:(plan.nr + 1))
-    )
-    for i in 1:plan.nr
-        g[i] = real(plan.irfft_result_cache[i]) * 2plan.nr * plan.Δρ
+    mul!(ws.frα, plan.irfft_plan, ws.spec)
+    # g may be view(ws.frα, 1:plan.nr),
+    # but each element is read before it is written.
+    @inbounds for i in 1:plan.nr
+        g[i] = ws.frα[i] * 2plan.nr * plan.Δρ
     end
     return g
 end
 
+"""
+Out-of-place version of [`sbt_small_k!`](@ref).
+"""
 function sbt_small_k(
         ℓ::Integer,
         f::AbstractVector{T},
@@ -259,39 +296,61 @@ function sbt_small_k(
         normalize::Bool
     ) where {T}
     g = zeros(T, plan.nr)
-    return sbt_small_k!(g, ℓ, f, plan, direction, normalize)
+    return sbt_small_k!(g, ℓ, f, plan, SBTWorkspace(plan), direction, normalize)
 end
 
+"""
+Compute the spherical Bessel transform of order `ℓ` of `f` in place into `g`,
+using `plan`. Blends the small- and large-`k` branches at the point where
+they best agree.
+
+`direction` is `:forward` (`r → k`, the default) or `:inverse` (`k → r`).
+`f` is extrapolated as `r^(np_in + ℓ)` (or `k^(np_in + ℓ)`) below the first
+grid point for the large-`k` branch. If `normalize`, the result is scaled by
+`sqrt(2/π)`. `g` and `f` must not alias.
+
+Scratch space comes from `workspace`, which is allocated if not given; pass an
+[`SBTWorkspace`](@ref) to avoid allocation. Concurrent tasks may share `plan`
+but each needs its own workspace.
+"""
 function sbt!(
         g::AbstractVector{T},
         ℓ::Integer,
         f::AbstractVector{T},
         plan::SBTPlan{T},
         np_in::Integer = 1; normalize = false,
-        direction = :forward
+        direction = :forward,
+        workspace::SBTWorkspace{T} = SBTWorkspace(plan)
     ) where {T}
-    sbt_large_k!(g, ℓ, f, plan, np_in, direction, normalize)
-    sbt_small_k!(plan.g_cache, ℓ, f, plan, direction, normalize)
-    minloc = argmin(1:plan.nr) do i
-        gi_large::Float64 = g[i]
-        gi_small::Float64 = plan.g_cache[i]
-        abs(gi_large - gi_small)
-    end
-    copy!(view(g, 1:minloc), view(plan.g_cache, 1:minloc))
+    Base.mightalias(g, f) && throw(ArgumentError("g and f must not alias"))
+    sbt_large_k!(g, ℓ, f, plan, workspace, np_in, direction, normalize)
+    # The small-k result is left in the first half of the FFT buffer.
+    g_small = view(workspace.frα, 1:plan.nr)
+    sbt_small_k!(g_small, ℓ, f, plan, workspace, direction, normalize)
+    minloc = argmin(i -> abs(g[i] - g_small[i]), 1:plan.nr)
+    copy!(view(g, 1:minloc), view(g_small, 1:minloc))
     return g
 end
 
+"""
+Out-of-place version of [`sbt!`](@ref).
+"""
 function sbt(
         ℓ::Integer,
         f::AbstractVector{T},
         plan::SBTPlan{T},
-        np_in::Integer = 1; normalize = false,
-        direction = :forward
+        np_in::Integer = 1; kwargs...
     ) where {T}
     g = zeros(T, plan.nr)
-    return sbt!(g, ℓ, f, plan, np_in; normalize=normalize, direction=direction)
+    return sbt!(g, ℓ, f, plan, np_in; kwargs...)
 end
 
+"""
+Construct an `SBTPlan` for logarithmic grid `r` and return the spherical
+Bessel transform of order `ℓ` of `f`, along with the conjugate `k` grid.
+
+See [`sbt!`](@ref) for the meaning of `np_in` and remaining `kwargs`.
+"""
 function sbt(
         ℓ::Integer,
         f::AbstractVector{T},
