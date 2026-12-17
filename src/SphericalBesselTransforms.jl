@@ -48,7 +48,7 @@ function construct_Mℓ_t(ℓmax, nr, Δt, κmin, ρmin, Δρ)
     ℓs = 0:ℓmax
     xs = exp.(ρmin .+ κmin .+ collect(0:(2nr - 1)) .* Δρ)
     jℓ_x = [sphericalbesselj(ℓ, x) for x in xs, ℓ in ℓs]
-    M̄ℓ_t = conj.(ifft(jℓ_x, 1)[1:(nr + 1), :])
+    M̄ℓ_t = rfft(jℓ_x, 1)
     return (; Mℓ_t, M̄ℓ_t)
 end
 
@@ -95,13 +95,12 @@ struct SBTPlan{T}
     Δρ::T
     k::Vector{T}
     kmin::T
-    rext::Vector{T}
+    # Ratios to the first grid point; the same on the r and k grids.
+    extrap::Vector{T}  # nr: (x/xmin) on the extension below xmin
+    premult::Vector{T}  # 2nr: (x/xmin)^(3/2) on the extended grid
     post_div_fac::Vector{T}
     Mℓ_t::Matrix{Complex{T}}
     M̄ℓ_t::Matrix{Complex{T}}
-    r32::Vector{T} # r^(3/2)
-    rmin32::T # rmin^(3/2)
-    rext32::Vector{T} # rext^(3/2)
     rfft_plan  # length 2nr → nr + 1
     irfft_plan  # length nr + 1 → 2nr
 end
@@ -149,17 +148,12 @@ function SBTPlan{T}(r::AbstractVector{T}, ℓmax::Int = 10, kmax::T = T(500)) wh
     k = exp(κmin) * exp.(collect(0:(nr - 1)) .* Δρ)
     kmin = minimum(k)
 
-    rext = minimum(r) * exp.(collect(-nr:-1) .* Δρ)
+    extrap = exp.(Δρ .* (-nr:-1))
+    premult = exp.(3 / 2 * Δρ .* (-nr:(nr - 1)))
     post_div_fac = exp.(-collect(0:(nr - 1)) * 3 / 2 * Δρ)
 
     Δt = 2π / (2nr * Δρ)
     Mℓ_t, M̄ℓ_t = construct_Mℓ_t(ℓmax, nr, Δt, κmin, ρmin, Δρ)
-
-    # Profiling showed that these are expensive to compute
-    # in the sbt function, so we precompute them here.
-    r32 = r .^ (3 / 2)
-    rmin32 = rmin^(3 / 2)
-    rext32 = rext .^ (3 / 2)
 
     rfft_plan = plan_rfft(zeros(T, 2nr))
     irfft_plan = plan_irfft(zeros(Complex{T}, nr + 1), 2nr)
@@ -168,9 +162,8 @@ function SBTPlan{T}(r::AbstractVector{T}, ℓmax::Int = 10, kmax::T = T(500)) wh
         ℓmax,
         r, rmin, nr, Δρ,
         k, kmin,
-        rext, post_div_fac,
+        extrap, premult, post_div_fac,
         Mℓ_t, M̄ℓ_t,
-        r32, rmin32, rext32,
         rfft_plan, irfft_plan
     )
 end
@@ -185,6 +178,13 @@ function SBTPlan(r::AbstractVector, ℓmax = 10, kmax = 500)
     return SBTPlan{T}(convert.(T, r), ℓmax, convert(T, kmax))
 end
 
+# Input grid, its first point, and the first point of the output grid.
+function grids(plan::SBTPlan, direction::Symbol)
+    direction == :forward && return plan.r, plan.rmin, plan.kmin
+    direction == :inverse && return plan.k, plan.kmin, plan.rmin
+    throw(ArgumentError("Invalid direction: $direction"))
+end
+
 """
 Compute the spherical Bessel transform of `f` via the large-`k` FFT branch,
 writing the result into `g`. Accurate away from `k = 0`.
@@ -196,31 +196,18 @@ function sbt_large_k!(
         plan::SBTPlan{T},
         ws::SBTWorkspace{T},
         np_in::Integer,
-        direction::Symbol,
-        normalize::Bool
+        xmin::T,
+        ymin::T
     ) where {T}
     check_args(g, ℓ, f, plan, ws)
-
     # Follows the procedure outlined in Sec.(3) of the paper following Eq.(32)
-    sqrt_2_over_π = normalize ? sqrt(2 / T(π)) : T(1)
-    if direction == :forward
-        rmin = plan.rmin
-        kmin = plan.kmin
-    elseif direction == :inverse
-        rmin = plan.kmin
-        kmin = plan.rmin
-    else
-        error("Invalid direction: $direction")
-    end
 
     # Step 1
     @inbounds for i in 1:plan.nr
-        ws.frα[i] = (
-            f[1] * (plan.rext[i] / plan.rmin)^(np_in + ℓ) * plan.rext32[i] / plan.rmin32
-        )
+        ws.frα[i] = f[1] * plan.extrap[i]^(np_in + ℓ) * plan.premult[i]
     end
     @inbounds for i in 1:plan.nr
-        ws.frα[plan.nr + i] = f[i] * plan.r32[i] / plan.rmin32
+        ws.frα[plan.nr + i] = f[i] * plan.premult[plan.nr + i]
     end
 
     # Step 2
@@ -236,7 +223,7 @@ function sbt_large_k!(
     # The real part of the inverse FFT of the zero-padded length-2nr spectrum
     # is half the irfft of its first nr + 1 entries (t = 0 term not halved).
     mul!(ws.frα, plan.irfft_plan, ws.spec)
-    c = (rmin / kmin)^(3 / 2) * plan.nr * sqrt_2_over_π
+    c = (xmin / ymin)^(3 / 2) * plan.nr
     @inbounds for i in 1:plan.nr
         g[i] = c * ws.frα[plan.nr + i] * plan.post_div_fac[i]
     end
@@ -251,11 +238,11 @@ function sbt_large_k(
         f::AbstractVector{T},
         plan::SBTPlan{T},
         np_in::Integer,
-        direction::Symbol,
-        normalize::Bool
+        direction::Symbol
     ) where {T}
     g = zeros(T, plan.nr)
-    return sbt_large_k!(g, ℓ, f, plan, SBTWorkspace(plan), np_in, direction, normalize)
+    _, xmin, ymin = grids(plan, direction)
+    return sbt_large_k!(g, ℓ, f, plan, SBTWorkspace(plan), np_in, xmin, ymin)
 end
 
 """
@@ -268,28 +255,20 @@ function sbt_small_k!(
         f::AbstractVector{T},
         plan::SBTPlan{T},
         ws::SBTWorkspace{T},
-        direction::Symbol,
-        normalize::Bool
+        x::AbstractVector{T}
     ) where {T}
     check_args(g, ℓ, f, plan, ws)
-    sqrt_2_over_π = normalize ? sqrt(2 / T(π)) : T(1)
-    if direction == :forward
-        ws.frα[1:plan.nr] .= plan.r .^ 3 .* f
-    elseif direction == :inverse
-        ws.frα[1:plan.nr] .= plan.k .^ 3 .* f
-    else
-        error("Invalid direction: $direction")
-    end
+    ws.frα[1:plan.nr] .= x .^ 3 .* f
     ws.frα[(plan.nr + 1):end] .= T(0)
     mul!(ws.spec, plan.rfft_plan, ws.frα)
     @inbounds for i in 1:plan.nr + 1
-        ws.spec[i] = conj(ws.spec[i]) * plan.M̄ℓ_t[i, ℓ + 1] * sqrt_2_over_π
+        ws.spec[i] = conj(ws.spec[i]) * plan.M̄ℓ_t[i, ℓ + 1]
     end
     mul!(ws.frα, plan.irfft_plan, ws.spec)
     # g may be view(ws.frα, 1:plan.nr),
     # but each element is read before it is written.
     @inbounds for i in 1:plan.nr
-        g[i] = ws.frα[i] * 2plan.nr * plan.Δρ
+        g[i] = ws.frα[i] * plan.Δρ
     end
     return g
 end
@@ -301,11 +280,11 @@ function sbt_small_k(
         ℓ::Integer,
         f::AbstractVector{T},
         plan::SBTPlan{T},
-        direction::Symbol,
-        normalize::Bool
+        direction::Symbol
     ) where {T}
     g = zeros(T, plan.nr)
-    return sbt_small_k!(g, ℓ, f, plan, SBTWorkspace(plan), direction, normalize)
+    x, _, _ = grids(plan, direction)
+    return sbt_small_k!(g, ℓ, f, plan, SBTWorkspace(plan), x)
 end
 
 """
@@ -332,12 +311,14 @@ function sbt!(
         workspace::SBTWorkspace{T} = SBTWorkspace(plan)
     ) where {T}
     Base.mightalias(g, f) && throw(ArgumentError("g and f must not alias"))
-    sbt_large_k!(g, ℓ, f, plan, workspace, np_in, direction, normalize)
+    x, xmin, ymin = grids(plan, direction)
+    sbt_large_k!(g, ℓ, f, plan, workspace, np_in, xmin, ymin)
     # The small-k result is left in the first half of the FFT buffer.
     g_small = view(workspace.frα, 1:plan.nr)
-    sbt_small_k!(g_small, ℓ, f, plan, workspace, direction, normalize)
+    sbt_small_k!(g_small, ℓ, f, plan, workspace, x)
     minloc = argmin(i -> abs(g[i] - g_small[i]), 1:plan.nr)
     copy!(view(g, 1:minloc), view(g_small, 1:minloc))
+    normalize && (g .*= sqrt(2 / T(π)))
     return g
 end
 
