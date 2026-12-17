@@ -1,4 +1,5 @@
 [deps]
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Polynomials = "f27b6e38-b328-58d1-80ce-0feddd5e7a45"
 PseudoPotentialData = "5751a51d-ac76-4487-a056-413ecf6fbe19"
 PseudoPotentialIO = "cb339c56-07fa-4cb2-923a-142469552264"

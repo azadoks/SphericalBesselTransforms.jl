@@ -64,23 +64,27 @@ function hgh_projector_fourier(file::HghFile, i, l, p::T) where {T <: Real}
     hgh_projector_polynomial(T, file, i, l, t) * exp(-t^2 / 2)
 end
 
-function test_hgh(file::HghFile, plan)
+function test_hgh(file::HghFile, plans)
     @testset "Vloc" begin
+        plan = plans[1]
         Vloc = hgh_local_direct.(file, plan.r)
         Vloc_corr = Vloc .+ sum(file.zion) ./ plan.r
         V̄loc_true = hgh_local_fourier.(file, plan.k)
         V̄loc_true_corr = V̄loc_true .+ 4π * sum(file.zion) ./ plan.k.^2
-        V̄loc_sbt = 4π * sbt(0, Vloc_corr, plan; normalize=false)
+        # Vloc_corr ≈ Zion / r as r → 0
+        V̄loc_sbt = 4π * mul!(similar(Vloc_corr), plan, Vloc_corr; np = -1)
         @test all(isapprox.(V̄loc_sbt, V̄loc_true_corr, atol=1e-6))
     end
     @testset "β" begin
         for l in 0:file.lmax
             for i in 1:size(file.h[l+1], 1)
+                plan = plans[l + 1]
                 P = hgh_projector_direct.(file, i, l, plan.r)
                 P̄_true = hgh_projector_fourier.(file, i, l, plan.k)
-                P̄_sbt = 4π * sbt(l, P, plan; normalize=false)
+                # P ∝ r^(l + 2(i - 1)) as r → 0
+                P̄_sbt = 4π * mul!(similar(P), plan, P; np = 2(i - 1))
                 @test all(isapprox.(P̄_sbt, P̄_true, atol=1e-10))
-                P_sbt = isbt(l, P̄_sbt ./ (4π), plan)
+                P_sbt = plan \ (P̄_sbt ./ (4π))
                 @test all(isapprox.(P_sbt, P, atol=1e-5))
             end
         end
@@ -93,15 +97,15 @@ end
     rmax = 20.0
     kmax = 500.0
     lmax = 4
-    r = collect(loggrid(rmin, rmax, N))
-    plan = SBTPlan{Float64}(r; lmax, kmax)
+    r = collect(_logrange(rmin, rmax, N))
+    plans = [SBTPlan{Float64}(r, l; kmax) for l in 0:lmax]
     for family_name in HGH_FAMILIES
         @testset "$(family_name)" begin
             family = PseudoFamily(family_name)
             for (el, path) in family
                 @testset "$(el)" begin
                     file = HghFile(path)
-                    test_hgh(file, plan)
+                    test_hgh(file, plans)
                 end
             end
         end

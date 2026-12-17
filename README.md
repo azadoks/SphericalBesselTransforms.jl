@@ -33,17 +33,24 @@ julia> f2 = isbt(l, g, k; rmax = 20);
 
 ```julia
 # set up
-julia> using SphericalBesselTransforms
-julia> lmax=5; kmax=500.0;
+julia> using SphericalBesselTransforms, LinearAlgebra
+julia> l = 0; kmax = 500.0;
 julia> r = exp.(range(log(1e-5), log(20), 1000));
 julia> f = [0.5 * beta^3 * exp(-beta * ri) for ri in r, beta in (2, 3, 4)];
 
-# create the SBT plan, from the grid or from its parameters
-julia> plan = SBTPlan(r; kmax, lmax)
-julia> plan = SBTPlan(1e-5, 20, 1000; kmax, lmax)
+# create a plan for order l, from the grid or from its parameters
+julia> plan = SBTPlan(r, l; kmax)
+julia> plan = SBTPlan(1e-5, 20, 1000, l; kmax)
 
-# perform many transforms
-julia> g = [sbt(0, f[:,i], plan) for i in axes(f, 2)]
+# perform many transforms; the plan acts like a matrix
+julia> g = [plan * f[:, i] for i in axes(f, 2)]
+
+# and transform back
+julia> f2 = plan \ g[1]
+
+# in place, without allocating
+julia> ws = SBTWorkspace(plan); g1 = similar(r);
+julia> mul!(g1, plan, f[:, 1]; workspace = ws)
 
 # access the domain of g
 julia> k = plan.k
