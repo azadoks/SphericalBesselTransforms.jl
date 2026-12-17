@@ -119,7 +119,16 @@ SBTWorkspace(plan::SBTPlan{T}) where {T} = SBTWorkspace{T}(
     zeros(T, 2plan.nr), zeros(Complex{T}, plan.nr + 1)
 )
 
-function check_workspace(plan::SBTPlan, ws::SBTWorkspace)
+# The transform loops skip bounds checks, so every index they use is checked here.
+function check_args(g, ℓ, f, plan::SBTPlan, ws::SBTWorkspace)
+    if !(0 <= ℓ <= plan.ℓmax)
+        throw(ArgumentError("ℓ = $ℓ is outside 0:$(plan.ℓmax) supported by the plan"))
+    end
+    if length(f) != plan.nr || length(g) != plan.nr
+        throw(DimensionMismatch(
+            "f and g must have length nr = $(plan.nr), got $(length(f)) and $(length(g))"
+        ))
+    end
     if length(ws.frα) != 2plan.nr || length(ws.spec) != plan.nr + 1
         throw(DimensionMismatch("workspace does not match plan (nr = $(plan.nr))"))
     end
@@ -190,7 +199,7 @@ function sbt_large_k!(
         direction::Symbol,
         normalize::Bool
     ) where {T}
-    check_workspace(plan, ws)
+    check_args(g, ℓ, f, plan, ws)
 
     # Follows the procedure outlined in Sec.(3) of the paper following Eq.(32)
     sqrt_2_over_π = normalize ? sqrt(2 / T(π)) : T(1)
@@ -262,7 +271,7 @@ function sbt_small_k!(
         direction::Symbol,
         normalize::Bool
     ) where {T}
-    check_workspace(plan, ws)
+    check_args(g, ℓ, f, plan, ws)
     sqrt_2_over_π = normalize ? sqrt(2 / T(π)) : T(1)
     if direction == :forward
         ws.frα[1:plan.nr] .= plan.r .^ 3 .* f
